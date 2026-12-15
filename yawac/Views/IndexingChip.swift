@@ -1,11 +1,11 @@
 import SwiftUI
 
 /// Slim "Indexing… N / M" chip shown above the sidebar search field
-/// while `MessageIndex.shared.progress == .running`. Auto-hides on
+/// while `index.progress == .running`. Auto-hides on
 /// `.done` / `.idle`.
 struct IndexingChip: View {
 
-    @Bindable var index: MessageIndex = .shared
+    @Bindable var index: MessageIndex
 
     var body: some View {
         switch index.progress {

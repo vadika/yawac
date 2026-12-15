@@ -5,9 +5,14 @@ import SwiftData
 
 @Observable @MainActor
 final class ChatListViewModel {
-    var chats: [Chat] = [] {
-        didSet { pushUnreadToSession() }
+    var chats: [Chat] = []
+    var totalUnread: Int {
+        let now = Date()
+        return chats.reduce(0) { total, chat in
+            (chat.mutedUntil ?? .distantPast) > now ? total : total + chat.unread
+        }
     }
+
     /// True while the cold-start bootstrap (`runBootstrap`) is in flight.
     /// Observable so the sidebar can show a `ProgressView` and any
     /// auto-selection (e.g. `lastSelectedChatJID` restore) can wait until
@@ -16,12 +21,18 @@ final class ChatListViewModel {
     private(set) var bootstrapping: Bool = true
     private let client: WAClient?
     private let context: ModelContext?
-    /// Weak link back to the global session so the menubar icon can
-    /// reflect the chats' aggregate unread count without subscribing
-    /// to vm.chats directly from app-level scope.
-    @ObservationIgnored weak var session: SessionViewModel?
+    private let directory: ContactDirectory
+    private let joinRequests: JoinRequestStore
+    private let notificationAccount: () -> String?
+    private let onDelete: ((String) -> Void)?
 
-    init(client: WAClient?, context: ModelContext? = nil, bootstrap: Bool = true) {
+    init(client: WAClient?, context: ModelContext? = nil, bootstrap: Bool = true,
+         directory: ContactDirectory? = nil, joinRequests: JoinRequestStore? = nil,
+         notificationAccount: @escaping () -> String? = { nil }, onDelete: ((String) -> Void)? = nil) {
+        self.directory = directory ?? ContactDirectory(client: client)
+        self.joinRequests = joinRequests ?? JoinRequestStore()
+        self.notificationAccount = notificationAccount
+        self.onDelete = onDelete
         self.client = client
         self.context = context
         // F5: defer the SwiftData fetch + raw SQLite scan that
@@ -33,18 +44,7 @@ final class ChatListViewModel {
         }
     }
 
-    /// Per-event chat-row work coalescer. `.message` bursts (history
-    /// sync, offline queue drain, group activity) hit `ingest` dozens
-    /// of times in a single runloop turn — each one used to invoke
-    /// `sortChats()` (O(n log n) on every chat) and `upsertPersisted`
-    /// (SwiftData fetch + write) synchronously. A 77-message burst →
-    /// 154 SwiftData ops + 77 sorts on the main actor in <5s, which
-    /// stalled HID delivery and drove the kernel wake-rate violation.
-    ///
-    /// Now `ingest` marks the chat JID dirty and arms a single 80ms
-    /// debounce task. The flush sorts once and persists the dirty
-    /// rows together. Persisted message rows continue to be written
-    /// per-event so no history is lost on crash.
+    /// Coalesce sidebar sorts and saves across committed message batches.
     @ObservationIgnored private var dirtyChatJIDs: Set<String> = []
     @ObservationIgnored private var pendingFlush: Task<Void, Never>?
 
@@ -52,35 +52,20 @@ final class ChatListViewModel {
         dirtyChatJIDs.insert(jid)
         if pendingFlush != nil { return }
         pendingFlush = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(80))
-            guard let self else { return }
-            self.pendingFlush = nil
-            self.flushDirtyChats()
+            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+            self?.flushDirtyChats()
         }
     }
 
-    private func flushDirtyChats() {
+    func flushDirtyChats() {
+        pendingFlush?.cancel()
+        pendingFlush = nil
         guard !dirtyChatJIDs.isEmpty else { return }
         sortChats()
-        let snapshot = dirtyChatJIDs
+        var updates: [String: Chat] = [:]
+        for chat in chats where dirtyChatJIDs.contains(chat.jid) { updates[chat.jid] = chat }
         dirtyChatJIDs.removeAll(keepingCapacity: true)
-        for jid in snapshot {
-            if let c = chats.first(where: { $0.jid == jid }) {
-                upsertPersisted(c, preview: c.lastMessage, save: false)
-            }
-        }
-        try? context?.save()
-    }
-
-    private func pushUnreadToSession() {
-        let now = Date()
-        let total = chats.reduce(0) { acc, c in
-            let muted = (c.mutedUntil.map { $0 > now }) ?? false
-            return muted ? acc : acc + c.unread
-        }
-        // Only write on change — chats mutates per-element in merge loops,
-        // and every redundant assign invalidates the menubar observers.
-        if session?.totalUnread != total { session?.totalUnread = total }
+        upsertPersisted(updates, includePreviews: true)
     }
 
     // MARK: - Delete tombstones
@@ -96,19 +81,21 @@ final class ChatListViewModel {
         if url == nil || url == AppPaths.messageStoreURL { return "yawac.deletedChats" }
         return "yawac.deletedChats.\(url!.path)"
     }
-    private var deletedChats: [String: Double] {
-        get { (UserDefaults.standard.dictionary(forKey: tombstoneKey)
-                as? [String: Double]) ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: tombstoneKey) }
+    // One sidebar owns the account's deletion markers. Reading defaults per
+    // contact or message would deserialize the entire map during every lookup.
+    @ObservationIgnored private lazy var deletedChats =
+        UserDefaults.standard.dictionary(forKey: tombstoneKey) as? [String: Double] ?? [:]
+
+    private func tombstone(_ jid: String, at timestamp: TimeInterval) {
+        deletedChats[jid] = timestamp
+        UserDefaults.standard.set(deletedChats, forKey: tombstoneKey)
     }
-    private func tombstone(_ jid: String) {
-        var d = deletedChats; d[jid] = Date().timeIntervalSince1970; deletedChats = d
-    }
+
     private func untombstone(_ jid: String) {
-        var d = deletedChats
-        guard d[jid] != nil else { return }
-        d.removeValue(forKey: jid); deletedChats = d
+        guard deletedChats.removeValue(forKey: jid) != nil else { return }
+        UserDefaults.standard.set(deletedChats, forKey: tombstoneKey)
     }
+
     private func isTombstoned(_ jid: String) -> Bool { deletedChats[jid] != nil }
     /// True when a message at `timestamp` (unix seconds) should keep the chat
     /// suppressed (it's an old replay of a deleted conversation).
@@ -171,7 +158,7 @@ final class ChatListViewModel {
         }
 
         // Mention resolution is deferred to the MainActor apply phase
-        // (`session.displayName` is MainActor-isolated). The raw preview
+        // (`ContactDirectory` is MainActor-isolated). The raw preview
         // is carried as-is in `Chat.lastMessage` here and resolved in
         // place before the snapshot is committed.
         let messageBearing = SQLiteDedupe.chatJIDsWithAnyMessage(at: container.configurations.first!.url)
@@ -203,7 +190,9 @@ final class ChatListViewModel {
                     pinnedAt: row.pinnedAt,
                     archivedAt: row.archivedAt,
                     mutedUntil: row.mutedUntil,
-                    groupDescription: row.groupDescription)
+                    groupDescription: row.groupDescription,
+                    ephemeralExpirationSeconds: row.ephemeralExpirationSeconds,
+                    ephemeralUpdatedAt: row.ephemeralUpdatedAt)
             }
             .filter { !tombstones.contains($0.jid) }
             .sorted(by: Self.chatOrder)
@@ -221,21 +210,16 @@ final class ChatListViewModel {
         // Snapshot inputs MainActor-side so the detached Task sees
         // value-typed sendables only.
         let tombstones = Set(deletedChats.keys)
-        let client = self.client
         let snap = await Task.detached(priority: .userInitiated) {
             ChatListViewModel.buildBootstrap(
                 container: container,
                 tombstones: tombstones)
         }.value
 
-        // Resolve mentions on MainActor — `session?.displayName(for:)` is
-        // MainActor-isolated. Doing this here also keeps the resolver
-        // current with whatever names arrived during the bootstrap
-        // window.
         let resolved: [Chat] = snap.chats.map { c in
             var c = c
-            c.lastMessage = resolveMentionsText(c.lastMessage) { [weak session] jid in
-                session?.displayName(for: jid) ?? jid
+            c.lastMessage = resolveMentionsText(c.lastMessage) { [directory] jid in
+                directory.displayName(for: jid)
             }
             return c
         }
@@ -277,7 +261,7 @@ final class ChatListViewModel {
 
     /// Total ordering for the sidebar. Pinned chats float to the
     /// top (newest pin first), unpinned fall back to recency.
-    private static func chatOrder(_ a: Chat, _ b: Chat) -> Bool {
+    nonisolated private static func chatOrder(_ a: Chat, _ b: Chat) -> Bool {
         switch (a.pinnedAt, b.pinnedAt) {
         case let (l?, r?): return l > r
         case (_?, nil):    return true
@@ -300,33 +284,22 @@ final class ChatListViewModel {
            (message.text ?? "").isEmpty { return false }
         let chatJID = JIDNormalize.canonical(message.chatJID, client: client)
 
-        // Deleted-chat handling: a message older-or-equal to the deletion is a
-        // history-sync replay of the cleared conversation — drop it so the chat
-        // stays deleted. A newer message means the conversation is alive again,
-        // so lift the tombstone and ingest normally (WhatsApp behavior).
-        // Tombstone semantics run synchronously here so a tombstone touched
-        // mid-coalesce window still suppresses replays correctly.
-        if suppressedByTombstone(chatJID, messageTS: message.timestamp) { return false }
-        untombstone(chatJID)
-
-        return true
+        return !suppressedByTombstone(chatJID, messageTS: message.timestamp)
     }
 
-    func applyCommittedMessages(_ batch: [BridgeMessage], outcomes: [MessageWriter.WriteOutcome], previews: [MessageWriter.ChatPreview] = []) {
-        if let session, session.fullSync.inFlight {
-            let dupes = outcomes.count(where: \.alreadySeen)
-            session.bumpFullSyncCounts(fresh: outcomes.count - dupes, dupe: dupes)
+    func applyCommittedMessages(_ outcomes: [MessageWriter.WriteOutcome], previews: [MessageWriter.ChatPreview]) {
+        if !deletedChats.isEmpty {
+            for outcome in outcomes { untombstone(outcome.canonicalChatJID) }
         }
         var working = chats
         var positions = Dictionary(working.enumerated().map { ($1.jid, $0) }, uniquingKeysWith: { first, _ in first })
-        for (message, outcome) in zip(batch, outcomes) {
-            applyChatRowUpdate(chats: &working, idxByJID: &positions, message: message,
-                               canonJID: outcome.canonicalChatJID, alreadySeen: outcome.alreadySeen)
+        for outcome in outcomes {
+            applyChatRowUpdate(chats: &working, idxByJID: &positions, outcome: outcome)
         }
         for preview in previews {
             guard let i = positions[preview.jid] else { continue }
-            working[i].lastMessage = resolveMentionsText(preview.text) { [weak session] jid in
-                session?.displayName(for: jid) ?? jid
+            working[i].lastMessage = resolveMentionsText(preview.text) { [directory] jid in
+                directory.displayName(for: jid)
             }
             working[i].lastTimestamp = preview.timestamp
             markChatDirty(preview.jid)
@@ -348,55 +321,16 @@ final class ChatListViewModel {
     /// the sidebar mid-history-sync.
     private func applyChatRowUpdate(chats: inout [Chat],
                                     idxByJID: inout [String: Int],
-                                    message: BridgeMessage,
-                                    canonJID: String,
-                                    alreadySeen: Bool) {
-        // F53: never let a system / protocol envelope advance the chat
-        // preview or timestamp. The bridge emits these for encryption-key
-        // changes, disappearing-timer changes, group meta-events etc.
-        // with a non-empty `text` payload ("Encryption key with
-        // X@lid changed."), so the previous order — text check first,
-        // kind switch second — let those strings replace the real last
-        // message in the sidebar. The chat row still persists to history
-        // via the writer pipeline; only the preview is skipped here.
-        if message.kind == "system" || message.kind == "protocol" {
-            return
+                                    outcome: MessageWriter.WriteOutcome) {
+        let message = outcome.message
+        guard message.kind != "system", message.kind != "protocol" else { return }
+        let chatJID = outcome.canonicalChatJID
+        let alreadySeen = outcome.alreadySeen || outcome.deleted
+        let preview = resolveMentionsText(outcome.preview) { [directory] jid in
+            directory.displayName(for: jid)
         }
-        let chatJID = canonJID
-        let rawPreview: String
-        if let text = message.text, !text.isEmpty {
-            rawPreview = text
-        } else {
-            switch message.kind {
-            case "image":    rawPreview = "📷 Photo"
-            case "video":    rawPreview = "🎥 Video"
-            case "audio":    rawPreview = "🎤 Audio"
-            case "document": rawPreview = "📄 Document"
-            case "sticker":  rawPreview = "Sticker"
-            case "location": rawPreview = "📍 Location"
-            case "poll":     rawPreview = "📊 \(message.poll?.question ?? "Poll")"
-            default:         rawPreview = "[\(message.kind)]"
-            }
-        }
-        let preview = resolveMentionsText(rawPreview) { [weak session] jid in
-            session?.displayName(for: jid) ?? jid
-        }
-
         let now = message.timestamp
-        // F37: use cached idx when present; fall back to firstIndex
-        // only on miss + memoize. Shadow `chats` is mutated in place;
-        // the caller publishes back to `self.chats` once after the
-        // batch.
-        let cachedIdx: Int?
-        if let i = idxByJID[chatJID] {
-            cachedIdx = i
-        } else if let i = chats.firstIndex(where: { $0.jid == chatJID }) {
-            idxByJID[chatJID] = i
-            cachedIdx = i
-        } else {
-            cachedIdx = nil
-        }
-        if let idx = cachedIdx {
+        if let idx = idxByJID[chatJID] {
             var c = chats[idx]
             let advancesTip = now >= c.lastTimestamp
             if advancesTip {
@@ -421,20 +355,12 @@ final class ChatListViewModel {
                !chatJID.hasSuffix("@broadcast") {
                 c.name = push
             }
-            if chatJID.hasSuffix("@broadcast"),
-               let resolved = session?.displayName(for: chatJID),
-               c.name != resolved {
-                c.name = resolved
+            if chatJID.hasSuffix("@broadcast") {
+                c.name = directory.displayName(for: chatJID)
             }
             chats[idx] = c
         } else {
-            let initialName: String
-            if chatJID.hasSuffix("@broadcast"),
-               let resolved = session?.displayName(for: chatJID), !resolved.isEmpty {
-                initialName = resolved
-            } else {
-                initialName = chatJID
-            }
+            let initialName = chatJID.hasSuffix("@broadcast") ? directory.displayName(for: chatJID) : chatJID
             // F31: brand-new chat row. Only mark unread=1 if the
             // message is fresh (within ~5 min of now). Otherwise it's a
             // backfill replay from F30 deep sync — don't inflate.
@@ -447,7 +373,7 @@ final class ChatListViewModel {
                 lastMessage: preview,
                 lastTimestamp: now,
                 unread: unread)
-            chats.append(c)
+            chats.append(applyingPendingTimer(c))
             // F37: memoize the new row in the per-flush cache.
             idxByJID[chatJID] = chats.count - 1
         }
@@ -460,7 +386,8 @@ final class ChatListViewModel {
             // already names the sender — skip subtitle.
             let subtitle: String? = {
                 guard chatJID.hasSuffix("@g.us") else { return nil }
-                if let s = session?.displayName(for: message.senderJID), !s.isEmpty {
+                let s = directory.displayName(for: message.senderJID)
+                if !s.isEmpty {
                     return s
                 }
                 if let push = message.senderPushName, !push.isEmpty {
@@ -476,11 +403,12 @@ final class ChatListViewModel {
                 // silence chats during cold-start.
                 let bell = chats.first(where: { $0.jid == chatJID })?.bellEnabled ?? true
                 NotificationService.notify(
+                    accountID: notificationAccount(),
                     title: title,
                     body: preview,
                     chatJID: chatJID,
                     subtitle: subtitle,
-                    resolveMentions: { [weak session] jid in session?.displayName(for: jid) ?? jid },
+                    resolveMentions: { [directory] jid in directory.displayName(for: jid) },
                     bellEnabled: bell)
             }
         }
@@ -512,12 +440,12 @@ final class ChatListViewModel {
         }
         // Explicit re-open of a previously deleted chat clears its tombstone.
         untombstone(jid)
-        let chat = Chat(
+        let chat = applyingPendingTimer(Chat(
             jid: jid,
             name: displayName,
             lastMessage: "",
             lastTimestamp: Int64(Date().timeIntervalSince1970),
-            unread: 0)
+            unread: 0))
         chats.append(chat)
         sortChats()
         upsertPersisted(chat)
@@ -539,7 +467,7 @@ final class ChatListViewModel {
         let chatName = chats.first(where: { $0.jid == canonChat })?.name ?? canonChat
         let reactSubtitle: String? = {
             guard canonChat.hasSuffix("@g.us") else { return nil }
-            let s = session?.displayName(for: r.senderJID) ?? ""
+            let s = directory.displayName(for: r.senderJID)
             return s.isEmpty ? nil : s
         }()
         if isMuted(canonChat, now: Date()) {
@@ -548,74 +476,53 @@ final class ChatListViewModel {
             // F73-F74: per-chat bell gate (see message notification above).
             let bell = chats.first(where: { $0.jid == canonChat })?.bellEnabled ?? true
             NotificationService.notify(
+                accountID: notificationAccount(),
                 title: chatName,
                 body: "\(r.emoji) reacted to your message",
                 chatJID: canonChat,
                 subtitle: reactSubtitle,
-                resolveMentions: { [weak session] jid in session?.displayName(for: jid) ?? jid },
+                resolveMentions: { [directory] jid in directory.displayName(for: jid) },
                 bellEnabled: bell)
         }
     }
 
-    func mergeGroups(_ gs: [BridgeGroupModel]) {
-        var idxByJID = Dictionary(uniqueKeysWithValues: chats.enumerated().map { ($1.jid, $0) })
-        for g in gs {
-            let jid = JIDNormalize.canonical(g.jid, client: client)
-            let parentJID: String? = {
-                guard let p = g.linkedParentJID, !p.isEmpty,
-                      p.hasSuffix("@g.us") else { return nil }
-                return p
-            }()
-            let amAdmin = isCurrentUserAdmin(group: g)
-            if let idx = idxByJID[jid] {
-                // Refresh community fields on existing chats so a previously
-                // synced regular-group row gets promoted to a community
-                // parent / sub-group if whatsmeow now reports it that way.
-                var c = chats[idx]
-                c.isCommunityParent = g.isParent
-                c.communityParentJID = parentJID
-                c.isDefaultSubGroup = g.isDefaultSubGroup
-                c.joinApprovalMode = g.joinApprovalMode
-                c.amAdmin = amAdmin
-                c.ephemeralExpirationSeconds = g.ephemeralExpirationSeconds
-                c.isAnnounce = g.isAnnounce
-                c.isLocked = g.isLocked
-                c.isAllMemberAdd = g.isAllMemberAdd
-                if c.name == jid && !g.name.isEmpty { c.name = g.name }
-                if c.lastTimestamp == 0 && g.created > 0 {
-                    c.lastTimestamp = g.created
-                }
-                chats[idx] = c
-                upsertPersisted(c, save: false)
-                continue
+    func mergeGroups(_ groups: [BridgeGroupModel]) {
+        guard !groups.isEmpty else { return }
+        let snapshotTime = Int64(Date().timeIntervalSince1970)
+        var rows = chats
+        var positions = Dictionary(uniqueKeysWithValues: rows.enumerated().map { ($1.jid, $0) })
+        var updates: [String: Chat] = [:]
+        for group in groups {
+            let jid = JIDNormalize.canonical(group.jid, client: client)
+            guard !isTombstoned(jid) else { continue }
+            directory.setName(group.name, for: jid)
+            let index = positions[jid] ?? rows.count
+            if index == rows.count {
+                rows.append(Chat(jid: jid, name: jid, lastMessage: group.topic, lastTimestamp: 0, unread: 0))
+                positions[jid] = index
+                pendingTimers.removeValue(forKey: jid)
             }
-            if isTombstoned(jid) { continue }
-            var fresh = Chat(
-                jid: jid,
-                name: g.name.isEmpty ? jid : g.name,
-                lastMessage: g.topic,
-                lastTimestamp: max(0, g.created),
-                unread: 0,
-                isCommunityParent: g.isParent,
-                communityParentJID: parentJID,
-                isDefaultSubGroup: g.isDefaultSubGroup)
-            fresh.joinApprovalMode = g.joinApprovalMode
-            fresh.amAdmin = amAdmin
-            fresh.ephemeralExpirationSeconds = g.ephemeralExpirationSeconds
-            fresh.isAnnounce = g.isAnnounce
-            fresh.isLocked = g.isLocked
-            fresh.isAllMemberAdd = g.isAllMemberAdd
-            chats.append(fresh)
-            idxByJID[jid] = chats.count - 1
-            upsertPersisted(chats[chats.count - 1], save: false)
+            var chat = rows[index]
+            if chat.name == jid && !group.name.isEmpty { chat.name = group.name }
+            if chat.lastTimestamp == 0 { chat.lastTimestamp = max(0, group.created) }
+            chat.isCommunityParent = group.isParent
+            chat.communityParentJID = group.linkedParentJID.flatMap { $0.hasSuffix("@g.us") ? $0 : nil }
+            chat.isDefaultSubGroup = group.isDefaultSubGroup
+            chat.joinApprovalMode = group.joinApprovalMode
+            chat.amAdmin = isCurrentUserAdmin(group: group)
+            chat.ephemeralExpirationSeconds = group.ephemeralExpirationSeconds
+            chat.ephemeralUpdatedAt = snapshotTime
+            chat.isAnnounce = group.isAnnounce
+            chat.isLocked = group.isLocked
+            chat.isAllMemberAdd = group.isAllMemberAdd
+            rows[index] = chat
+            updates[jid] = chat
         }
-        try? context?.save()
-        sortChats()
+        guard !updates.isEmpty else { return }
+        upsertPersisted(updates)
+        chats = rows.sorted(by: Self.chatOrder)
     }
 
-    /// Apply a live JoinedGroup notification. Unlike the periodic group-list
-    /// snapshot, this carries the time this account was added, so a newly
-    /// joined old group sorts at the join event rather than its creation date.
     func mergeJoinedGroup(_ group: BridgeGroupModel, at date: Date) {
         let jid = JIDNormalize.canonical(group.jid, client: client)
         untombstone(jid)
@@ -636,12 +543,12 @@ final class ChatListViewModel {
     func applyHistoryConversation(chatJID: String, name: String, at date: Date) {
         guard chatJID.hasSuffix("@g.us") else { return }
         guard let idx = chats.firstIndex(where: { $0.jid == chatJID }) else {
-            let chat = Chat(
+            let chat = applyingPendingTimer(Chat(
                 jid: chatJID,
                 name: name.isEmpty ? chatJID : name,
                 lastMessage: "",
                 lastTimestamp: Int64(date.timeIntervalSince1970),
-                unread: 0)
+                unread: 0))
             chats.append(chat)
             upsertPersisted(chat)
             sortChats()
@@ -668,80 +575,77 @@ final class ChatListViewModel {
         }
     }
 
-    func mergeContacts(_ cs: [BridgeContact]) {
-        var known = Set(chats.map(\.jid))
-        for c in cs {
-            let jid = JIDNormalize.bare(c.jid)
-            if known.contains(jid) { continue }
-            if isTombstoned(jid) { continue }
-            let chat = Chat(
-                jid: jid,
-                name: c.name,
-                lastMessage: "",
-                lastTimestamp: 0,
-                unread: 0)
-            chats.append(chat)
-            known.insert(jid)
-            upsertPersisted(chat, save: false)
+    func mergeContacts(_ contacts: [BridgeContact]) {
+        var rows = chats
+        var positions = Dictionary(uniqueKeysWithValues: rows.enumerated().map { ($1.jid, $0) })
+        var updates: [String: Chat] = [:]
+        for contact in contacts {
+            let jid = JIDNormalize.bare(contact.jid)
+            directory.setName(contact.name, for: jid, isSaved: contact.fullName?.isEmpty == false)
+            if let i = positions[jid] {
+                guard !contact.name.isEmpty, rows[i].name != contact.name else { continue }
+                rows[i].name = contact.name
+                updates[jid] = rows[i]
+            } else {
+                guard !isTombstoned(jid) else { continue }
+                let chat = applyingPendingTimer(Chat(jid: jid, name: directory.names[jid] ?? jid,
+                                                     lastMessage: "", lastTimestamp: 0, unread: 0))
+                positions[jid] = rows.count
+                rows.append(chat)
+                updates[jid] = chat
+            }
         }
-        try? context?.save()
-        sortChats()
+        guard !updates.isEmpty else { return }
+        upsertPersisted(updates)
+        chats = rows.sorted(by: Self.chatOrder)
     }
 
     private func sortChats() {
         chats.sort(by: Self.chatOrder)
     }
 
-    func resolveNames(_ cs: [BridgeContact]) {
-        let byJID = Dictionary(cs.map { ($0.jid, $0.name) },
-                               uniquingKeysWith: { first, _ in first })
-        for i in chats.indices {
-            if let resolved = byJID[chats[i].jid], chats[i].name != resolved {
-                chats[i].name = resolved
-                upsertPersisted(chats[i], save: false)
-            }
-        }
-        try? context?.save()
+    private func upsertPersisted(_ chat: Chat) {
+        upsertPersisted([chat.jid: chat])
     }
 
-    private func upsertPersisted(_ c: Chat, preview: String? = nil, save: Bool = true) {
-        guard let context else { return }
-        let jid = c.jid
-        let descriptor = FetchDescriptor<PersistedChat>(
-            predicate: #Predicate { $0.jid == jid })
-        if let existing = try? context.fetch(descriptor).first {
-            existing.name = c.name
-            existing.lastTimestamp = Date(timeIntervalSince1970: TimeInterval(c.lastTimestamp))
-            existing.unread = c.unread
-            existing.communityParentJID = c.communityParentJID
-            existing.isCommunityParent = c.isCommunityParent
-            existing.isDefaultSubGroup = c.isDefaultSubGroup
-            existing.pinnedAt = c.pinnedAt
-            existing.archivedAt = c.archivedAt
-            existing.mutedUntil = c.mutedUntil
-            existing.bellEnabled = c.bellEnabled
-            existing.folderIDs = c.folderIDs
-            existing.groupDescription = c.groupDescription
-            if let preview { existing.lastMessageText = preview }
-        } else {
-            let row = PersistedChat(
-                jid: c.jid,
-                name: c.name,
-                lastMessageText: preview,
-                lastTimestamp: Date(timeIntervalSince1970: TimeInterval(c.lastTimestamp)),
-                unread: c.unread,
-                communityParentJID: c.communityParentJID,
-                isCommunityParent: c.isCommunityParent,
-                isDefaultSubGroup: c.isDefaultSubGroup,
-                pinnedAt: c.pinnedAt,
-                archivedAt: c.archivedAt,
-                mutedUntil: c.mutedUntil,
-                groupDescription: c.groupDescription)
-            row.bellEnabled = c.bellEnabled
-            row.folderIDs = c.folderIDs
-            context.insert(row)
+    private func upsertPersisted(_ updates: [String: Chat], includePreviews: Bool = false) {
+        guard let context, !updates.isEmpty else { return }
+        do {
+            var existing: [String: PersistedChat] = [:]
+            try SQLiteDedupe.forEachIDBatch(Array(updates.keys)) { keys in
+                let descriptor = FetchDescriptor<PersistedChat>(predicate: #Predicate { keys.contains($0.jid) })
+                for row in try context.fetch(descriptor) { existing[row.jid] = row }
+            }
+            for (jid, chat) in updates {
+                let timestamp = Date(timeIntervalSince1970: TimeInterval(chat.lastTimestamp))
+                let row: PersistedChat
+                if let stored = existing[jid] {
+                    row = stored
+                    row.name = chat.name
+                    row.lastTimestamp = timestamp
+                    row.unread = chat.unread
+                } else {
+                    row = PersistedChat(jid: jid, name: chat.name, lastMessageText: nil,
+                                        lastTimestamp: timestamp, unread: chat.unread)
+                }
+                if includePreviews { row.lastMessageText = chat.lastMessage }
+                row.communityParentJID = chat.communityParentJID
+                row.isCommunityParent = chat.isCommunityParent
+                row.isDefaultSubGroup = chat.isDefaultSubGroup
+                row.pinnedAt = chat.pinnedAt
+                row.archivedAt = chat.archivedAt
+                row.mutedUntil = chat.mutedUntil
+                row.bellEnabled = chat.bellEnabled
+                row.folderIDs = chat.folderIDs
+                row.groupDescription = chat.groupDescription
+                row.ephemeralExpirationSeconds = chat.ephemeralExpirationSeconds
+                row.ephemeralUpdatedAt = chat.ephemeralUpdatedAt
+                if existing[jid] == nil { context.insert(row) }
+            }
+            try context.save()
+        } catch {
+            NSLog("[yawac/sidebar] Could not persist chats: %@", String(describing: error))
         }
-        if save { try? context.save() }
     }
 
     /// Toggle pin state for `chat`. Sends an appstate patch (the
@@ -767,36 +671,61 @@ final class ChatListViewModel {
         applyLocalPin(chatJID: chatJID, pinnedAt: pinned ? at : nil)
     }
 
-    /// Cold-start sync: ask the bridge which of our known chats are
-    /// pinned according to whatsmeow's local appstate store, then
-    /// reconcile any mismatches. whatsmeow doesn't re-emit events.Pin
-    /// for already-synced patches, so without this the sidebar starts
-    /// up with stale state for any chat pinned before our last save.
-    func reconcilePinsWithStore() {
+    func refresh(writer: MessageWriter) async throws {
         guard let client else { return }
-        let jids = chats.map(\.jid)
-        Task { @MainActor in
-            let pinned: Set<String>
+        let contacts = await Task.detached(priority: .utility) { (try? client.listContacts()) ?? [] }.value
+        guard !Task.isCancelled else { return }
+        mergeContacts(contacts)
+        let groups = await Task.detached(priority: .utility) { (try? client.listGroups()) ?? [] }.value
+        guard !Task.isCancelled else { return }
+        mergeGroups(groups)
+        try await reconcileLIDDuplicates(writer: writer)
+        guard !Task.isCancelled else { return }
+        await reconcileSettings()
+    }
+
+    static func muteDate(_ milliseconds: Int64) -> Date? {
+        milliseconds == 0 ? nil : Date(timeIntervalSince1970: Double(milliseconds) / 1000)
+    }
+
+    // Already-synced app state is not replayed on connect. Compare each
+    // field with its pre-read value so a live update wins during the read.
+    func reconcileSettings() async {
+        guard let client else { return }
+        let baseline = Dictionary(uniqueKeysWithValues: chats.map { ($0.jid, ($0.pinnedAt, $0.mutedUntil)) })
+        let jids = Array(baseline.keys)
+        guard !jids.isEmpty else { return }
+        let (pins, mutes) = await Task.detached(priority: .utility) {
+            var pins: Set<String>?
+            var mutes: [String: Int64]?
+            do { pins = try Set(client.listPinnedChats(jids: jids)) }
+            catch { NSLog("[yawac/pin-reconcile] failed: %@", String(describing: error)) }
             do {
-                pinned = try await Task.detached(priority: .utility) {
-                    Set(try client.listPinnedChats(jids: jids))
-                }.value
-            } catch {
-                NSLog("[yawac/pin-reconcile] failed: %@", String(describing: error))
-                return
+                mutes = try Dictionary(client.listMutedChats(jids: jids).map { ($0.jid, $0.mutedUntilMs) },
+                                       uniquingKeysWith: { first, _ in first })
+            } catch { NSLog("[yawac/mute-reconcile] failed: %@", String(describing: error)) }
+            return (pins, mutes)
+        }.value
+        guard !Task.isCancelled else { return }
+        var rows = chats
+        var updates: [String: Chat] = [:]
+        let now = Date()
+        for i in rows.indices {
+            var chat = rows[i]
+            guard let (pin, mute) = baseline[chat.jid] else { continue }
+            if let pins, chat.pinnedAt == pin {
+                chat.pinnedAt = pins.contains(chat.jid) ? (pin ?? now) : nil
             }
-            var changed = false
-            let now = Date()
-            for i in chats.indices {
-                let isPinned = pinned.contains(chats[i].jid)
-                let wasPinned = chats[i].pinnedAt != nil
-                if isPinned == wasPinned { continue }
-                chats[i].pinnedAt = isPinned ? (chats[i].pinnedAt ?? now) : nil
-                upsertPersisted(chats[i], save: false)
-                changed = true
+            if let mutes, chat.mutedUntil == mute {
+                chat.mutedUntil = Self.muteDate(mutes[chat.jid] ?? 0)
             }
-            if changed { try? context?.save(); sortChats() }
+            guard chat != rows[i] else { continue }
+            rows[i] = chat
+            updates[chat.jid] = chat
         }
+        guard !updates.isEmpty else { return }
+        upsertPersisted(updates)
+        chats = rows.sorted(by: Self.chatOrder)
     }
 
     /// Collapse `@lid` chats that now resolve (via whatsmeow's LID map) to a
@@ -806,7 +735,7 @@ final class ChatListViewModel {
     /// been learned (e.g. after a block resolves one, or on reconnect/sync).
     /// Merges unread/last/name into the phone chat, reparents the LID chat's
     /// messages, and drops the LID row. No-op when no resolvable dups exist.
-    func reconcileLIDDuplicates() {
+    private func reconcileLIDDuplicates(writer: MessageWriter) async throws {
         guard let client else { return }
         let pnJIDs = Set(chats.filter { $0.jid.hasSuffix("@s.whatsapp.net") }.map(\.jid))
         var pairs: [(lid: String, pn: String)] = []
@@ -817,14 +746,9 @@ final class ChatListViewModel {
             }
         }
         guard !pairs.isEmpty else { return }
-        guard let writer = session?.messageWriter else { return }
-        Task {
-            do {
-                try await writer.mergeChats(pairs)
-                chats.removeAll { chat in pairs.contains { $0.lid == chat.jid || $0.pn == chat.jid } }
-                await runBootstrap()
-            } catch { session?.persistenceError = error.localizedDescription }
-        }
+        try await writer.mergeChats(pairs)
+        chats.removeAll { chat in pairs.contains { $0.lid == chat.jid || $0.pn == chat.jid } }
+        await runBootstrap()
     }
 
     private func applyLocalPin(chatJID: String, pinnedAt: Date?) {
@@ -848,6 +772,13 @@ final class ChatListViewModel {
     /// (year 9999, UTC) to the second; treat any `mutedUntil > now + 100y`
     /// as "Always" in the UI label.
     static let muteForever = Date(timeIntervalSinceReferenceDate: 253_402_300_799)
+
+    private var ownPhoneDigits: String {
+        guard let jid = client?.ownJID, let at = jid.firstIndex(of: "@") else {
+            return ""
+        }
+        return String(jid[..<at])
+    }
 
     /// True when `chatJID`'s `mutedUntil` is in the future relative to `now`.
     /// `now` injectable for deterministic tests.
@@ -874,7 +805,7 @@ final class ChatListViewModel {
         guard isMuted(chatJID, now: Date()) else { return false }
         let isGroup = chatJID.hasSuffix("@g.us")
         guard isGroup else { return true }
-        let digits = ownPhoneDigits ?? session?.ownPhoneDigits ?? ""
+        let digits = ownPhoneDigits ?? self.ownPhoneDigits
         guard !digits.isEmpty else { return true }
         let body = message.text ?? ""
         return !body.contains("@\(digits)")
@@ -955,40 +886,6 @@ final class ChatListViewModel {
         }
     }
 
-    /// Cold-start reconcile: pull whatsmeow's local muted-chats list
-    /// and align our rows. whatsmeow doesn't re-emit events.Mute for
-    /// already-synced patches on reconnect.
-    func reconcileMutedWithStore() {
-        guard let client else { return }
-        let jids = chats.map(\.jid)
-        Task { @MainActor in
-            let entries: [(jid: String, mutedUntilMs: Int64)]
-            do {
-                entries = try await Task.detached(priority: .utility) {
-                    try client.listMutedChats(jids: jids)
-                }.value
-            } catch {
-                NSLog("[yawac/mute-reconcile] failed: %@",
-                      String(describing: error))
-                return
-            }
-            let byJID = Dictionary(entries.map { ($0.jid, $0.mutedUntilMs) },
-                                   uniquingKeysWith: { first, _ in first })
-            var changed = false
-            for i in chats.indices {
-                let serverMs = byJID[chats[i].jid] ?? 0
-                let serverUntil: Date? = serverMs == 0
-                    ? nil
-                    : Date(timeIntervalSince1970: TimeInterval(serverMs) / 1000)
-                if chats[i].mutedUntil == serverUntil { continue }
-                chats[i].mutedUntil = serverUntil
-                upsertPersisted(chats[i], save: false)
-                changed = true
-            }
-            if changed { try? context?.save(); sortChats() }
-        }
-    }
-
     // MARK: - Group info (name + description)
 
     /// Issues `SetGroupName` to the bridge + optimistic local apply.
@@ -1057,12 +954,8 @@ final class ChatListViewModel {
                 try? context.save()
             }
         }
-        // Keep the session-level contactNames in sync so every surface
-        // that reads names via `session.displayName(for:)` — chat header,
-        // notifications, mention chips — sees the new name without a
-        // separate reconcile.
         if let n = name, !n.isEmpty {
-            session?.setContactNameOverride(jid: chatJID, name: n)
+            directory.setName(n, for: chatJID)
         }
     }
 
@@ -1088,17 +981,38 @@ final class ChatListViewModel {
         chats[idx].joinApprovalMode = on
     }
 
-    /// Apply a live `ephemeralTimerChanged` event (or an optimistic local
-    /// edit) onto `Chat.ephemeralExpirationSeconds` so the inspector
-    /// picker and any future composer banner reflect the new timer
-    /// without waiting for the next `mergeGroups`. Runtime-only — the
-    /// field is not persisted (a fresh ListGroups on the next connect
-    /// repopulates it for groups; 1:1 chats hydrate only via this event).
-    func applyEphemeralTimer(chatJID: String, seconds: Int32) {
+    // A timer can precede the first message that creates its sidebar row.
+    @ObservationIgnored private var pendingTimers: [String: (seconds: Int32, timestamp: Int64)] = [:]
+
+    func expiration(for jid: String) -> Int32 {
+        chats.first { $0.jid == jid }?.ephemeralExpirationSeconds ?? pendingTimers[jid]?.seconds ?? 0
+    }
+
+    private func applyingPendingTimer(_ chat: Chat) -> Chat {
+        guard let timer = pendingTimers.removeValue(forKey: chat.jid) else { return chat }
+        var chat = chat
+        chat.ephemeralExpirationSeconds = timer.seconds
+        chat.ephemeralUpdatedAt = timer.timestamp
+        return chat
+    }
+
+    func applyEphemeralTimer(chatJID: String, seconds: Int32, timestamp: Int64 = 0) {
         guard let idx = chats.firstIndex(where: { $0.jid == chatJID }) else {
+            if timestamp >= (pendingTimers[chatJID]?.timestamp ?? 0) {
+                pendingTimers[chatJID] = (seconds, timestamp)
+            }
             return
         }
-        chats[idx].ephemeralExpirationSeconds = seconds
+        // Older history hints must not undo a newer change, including "off".
+        guard timestamp >= chats[idx].ephemeralUpdatedAt else { return }
+        var chat = chats[idx]
+        let changed = chat.ephemeralExpirationSeconds != seconds
+        guard changed || timestamp > chat.ephemeralUpdatedAt else { return }
+        chat.ephemeralExpirationSeconds = seconds
+        chat.ephemeralUpdatedAt = timestamp
+        chats[idx] = chat
+        if changed { upsertPersisted(chat) }
+        else { markChatDirty(chatJID) }
     }
 
     /// Apply a live "Only admins can send messages" flip (or an optimistic
@@ -1144,7 +1058,7 @@ final class ChatListViewModel {
     /// `ChatListView` stays declarative.
     func pendingRequestsChip(for chat: Chat) -> Int? {
         guard chat.amAdmin else { return nil }
-        guard let n = session?.joinRequestStore.counts[chat.jid],
+        guard let n = joinRequests.counts[chat.jid],
               n > 0 else { return nil }
         return n
     }
@@ -1282,26 +1196,22 @@ final class ChatListViewModel {
                 }
             }
         }
-        removeChatLocally(chat.jid)
-        session?.deletedChatJID = chat.jid
+        applyIncomingDelete(chatJID: chat.jid)
     }
 
     func applyIncomingDelete(chatJID: String) {
-        removeChatLocally(chatJID)
-        session?.deletedChatJID = chatJID
+        if let onDelete {
+            onDelete(chatJID)
+        } else {
+            hideDeletedChat(chatJID)
+        }
     }
 
-    func hideDeletedChat(_ jid: String) {
-        tombstone(jid)
+    func hideDeletedChat(_ jid: String, at timestamp: TimeInterval = Date().timeIntervalSince1970) {
+        tombstone(jid, at: timestamp)
+        pendingTimers.removeValue(forKey: jid)
         dirtyChatJIDs.remove(jid)
         chats.removeAll { $0.jid == jid }
-        session?.deletedChatJID = jid
-    }
-
-    private func removeChatLocally(_ chatJID: String) {
-        hideDeletedChat(chatJID)
-        guard let session else { return }
-        session.purgeChat(chatJID)
     }
 
     /// Save a contact name (synced to the phone). Updates the local name on
@@ -1326,8 +1236,7 @@ final class ChatListViewModel {
     func applyIncomingContact(jid: String, fullName: String) {
         guard !fullName.isEmpty else { return }
         let bare = JIDNormalize.bare(jid)
-        session?.contactNames[bare] = fullName
-        session?.markSavedContact(bare)
+        directory.setName(fullName, for: bare, isSaved: true)
         if let idx = chats.firstIndex(where: { $0.jid == bare }) {
             chats[idx].name = fullName
             upsertPersisted(chats[idx])

@@ -259,6 +259,8 @@ final class PersistedChat {
     var archivedAt: Date? = nil
     var mutedUntil: Date? = nil
     var groupDescription: String? = nil
+    var ephemeralExpirationSeconds: Int32 = 0
+    var ephemeralUpdatedAt: Int64 = 0
     /// Composer text typed-but-unsent for this chat, persisted so a
     /// restart keeps the draft. Local to this device — WhatsApp drafts
     /// are not synced cross-device.

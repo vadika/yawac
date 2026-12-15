@@ -78,7 +78,7 @@ struct ConversationView: View {
     }
 
     private func resolveMediaPath(_ id: String) -> String? {
-        vm?.localPaths[id]
+        vm?.media.localPaths[id]
     }
 
     private func jumpToMessage(_ id: String) {
@@ -211,7 +211,7 @@ struct ConversationView: View {
                     }
                 }
                 if isDirect {
-                    Button(session.isSavedContact(chat.jid) ? "Edit name…" : "Add to contacts…") {
+                    Button(session.directory.isSavedContact(chat.jid) ? "Edit name…" : "Add to contacts…") {
                         contactEditing = chat
                     }
                     if session.isBlocked(chat.jid) {
@@ -369,13 +369,13 @@ struct ConversationView: View {
                                 // top-of-array (oldest) rows don't get laid out
                                 // on first paint and the user doesn't see the
                                 // "oldest-first then jump to bottom" flash.
-                                if vm.hasMoreStoredHistory {
+                                if vm.history.hasMoreStoredHistory {
                                     HStack {
                                         Spacer()
                                         Button {
-                                            vm.loadMoreStoredHistory()
+                                            vm.loadOlder(allowPhone: false)
                                         } label: {
-                                            if vm.loadingOlder {
+                                            if vm.history.loadingOlder {
                                                 HStack(spacing: 4) {
                                                     ProgressView().controlSize(.small)
                                                     Text("Loading earlier messages…")
@@ -385,21 +385,21 @@ struct ConversationView: View {
                                             }
                                         }
                                         .buttonStyle(.borderless)
-                                        .disabled(vm.loadingOlder)
+                                        .disabled(vm.history.loadingOlder)
                                         .padding(.vertical, 6)
                                         Spacer()
                                     }
                                     // Reaching the top loads one bounded local
                                     // page. Stable row IDs plus scrollPosition
                                     // preserve the visible anchor on prepend.
-                                    .onAppear { vm.loadMoreStoredHistory() }
-                                } else if !vm.olderUnavailable {
+                                    .onAppear { vm.loadOlder(allowPhone: false) }
+                                } else if !vm.history.olderUnavailable {
                                     HStack {
                                         Spacer()
                                         Button {
-                                            vm.requestOlderHistory()
+                                            vm.loadOlder(allowPhone: true)
                                         } label: {
-                                            if vm.loadingOlder {
+                                            if vm.history.loadingOlder {
                                                 HStack(spacing: 4) {
                                                     ProgressView().controlSize(.small)
                                                     Text("Loading earlier messages…")
@@ -409,7 +409,7 @@ struct ConversationView: View {
                                             }
                                         }
                                         .buttonStyle(.borderless)
-                                        .disabled(vm.loadingOlder)
+                                        .disabled(vm.history.loadingOlder)
                                         .padding(.vertical, 6)
                                         Spacer()
                                     }
@@ -513,7 +513,7 @@ struct ConversationView: View {
                                 }
                                 let nonBottomAnchor: String? = {
                                     if let hit = cachedHit, hit != vm.messages.last?.id { return hit }
-                                    if let unread = vm.initialAnchorID, unread != vm.messages.last?.id { return unread }
+                                    if let unread = vm.history.initialAnchorID, unread != vm.messages.last?.id { return unread }
                                     return nil
                                 }()
                                 if let target = nonBottomAnchor {
@@ -657,7 +657,7 @@ struct ConversationView: View {
             if let anchor = lastVisibleMessageID {
                 session.nav.captureAnchor(jid: chatJID, messageID: anchor)
             }
-            vm?.cancelHistoryLoad()
+            vm?.stopConversationWork()
             if session.currentConversation === vm { session.currentConversation = nil }
         }
         .task(id: chatJID) {
@@ -673,19 +673,18 @@ struct ConversationView: View {
             didInitialScroll = false
             atBottom = false
             lastSeenCount = 0
-            self.vm?.cancelHistoryLoad()
+            self.vm?.stopConversationWork()
             self.vm?.cancelForward()
-            let vm = ConversationViewModel(chatJID: chatJID, client: client, context: modelContext, writer: session.messageWriter)
+            let vm = ConversationViewModel(chatJID: chatJID, client: client, context: modelContext, session: session)
             self.vm = vm
             session.currentConversation = vm
-            vm.chatList = session.chatList
             vm.loadHistory()
             session.applyPendingURLDraft(to: vm)
             // Recover messages the phone consumed while yawac was offline only
             // for the chat the user is viewing. A reconnect-wide fan-out woke
             // the phone once per stored chat and caused false alerts/battery
             // drain. Session-level dedupe keeps this to one request per chat.
-            await session.requestRecentHistoryIfNeeded(for: chatJID)
+            await session.recovery?.requestRecentHistoryIfNeeded(for: chatJID)
             guard !Task.isCancelled, session.currentConversation === vm else { return }
             // Don't bulk-clear unread on chat open — let
             // ViewportReadModifier dwell-mark each visible row instead
@@ -699,7 +698,7 @@ struct ConversationView: View {
             if vm.messages.contains(where: { msg in
                 if case .poll = msg.body { return true } else { return false }
             }) {
-                vm.refreshPollTallies()
+                vm.history.refreshPollTallies()
             }
             // Consume a reply target stashed by the "Reply privately"
             // affordance in a prior CVM (see MessageRow's
@@ -721,11 +720,11 @@ struct ConversationView: View {
             message: msg,
             status: vm.receiptStatus[msg.id],
             senderName: session.displayName(for: msg.senderJID),
-            localPath: vm.localPaths[msg.id],
+            localPath: vm.media.localPaths[msg.id],
             reactions: vm.reactions(for: msg.id),
             reactors: vm.reactors(for: msg.id),
-            downloadError: vm.downloadErrors[msg.id],
-            onRetryDownload: vm.retryHandler(for: msg),
+            downloadError: vm.media.downloadErrors[msg.id],
+            onRetryDownload: vm.media.retryHandler(for: msg),
             voteCounts: vm.voteCounts(for: msg.id),
             votersByOption: vm.voters(for: msg.id),
             mySelections: vm.mySelections(for: msg.id),

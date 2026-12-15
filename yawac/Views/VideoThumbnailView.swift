@@ -62,7 +62,7 @@ struct VideoThumbnailView: View {
     }()
 
     /// SHA disk-cache PNG path for a video source `path`. Exposed
-    /// `internal static` so `ConversationViewModel.buildHistorySnapshot`
+    /// `internal static` so `ConversationHistoryReader.buildHistorySnapshot`
     /// can probe / read the pre-existing PNG bytes off-MainActor for the
     /// in-memory `ThumbnailCache.preheatVideo` warm-up.
     nonisolated static func cachePath(for path: String) -> URL {

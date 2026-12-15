@@ -7,7 +7,7 @@ import AppIntents
 
 @main
 struct YawacApp: App {
-    @State private var session: SessionViewModel
+    @State private var session = SessionViewModel()
     @State private var showShortcuts = false
     // F41: Sparkle 2 updater. The controller owns its own Updater
     // instance, reads SUFeedURL + SUPublicEDKey from Info.plist, and
@@ -39,21 +39,8 @@ struct YawacApp: App {
         }
         return vm
     }()
-    let container: ModelContainer
 
     init() {
-        do {
-            self.container = try ModelContainer(
-                for: PersistedMessage.self,
-                PersistedChat.self,
-                PersistedReaction.self,
-                PersistedPollVote.self,
-                PersistedFolder.self,
-                configurations: ModelConfiguration(url: AppPaths.messageStoreURL))
-        } catch {
-            fatalError("ModelContainer: \(error)")
-        }
-        _session = State(initialValue: SessionViewModel(container: container))
         guard !AppPaths.isRunningTests else { return }
         Task { await NotificationService.requestAuthorization() }
         UNUserNotificationCenter.current().delegate = NotificationRouter.shared
@@ -65,7 +52,6 @@ struct YawacApp: App {
             AppRoot()
                 .environment(session)
                 .environment(translation)
-                .modelContainer(container)
                 .frame(minWidth: 900, minHeight: 600)
                 .preferredColorScheme(.dark)
                 .background(Theme.bg)
@@ -79,6 +65,12 @@ struct YawacApp: App {
                     // F73: bind the session every appearance (the
                     // singleton survives WindowGroup teardown), then
                     // reflect the current "Show in menu bar" setting.
+                    session.onLogout = {
+                        translation = TranslationViewModel(store: TranslationStore(), model: translation.model,
+                                                           loadEngine: translation.loadEngine,
+                                                           translateText: translation.translateText)
+                        session = SessionViewModel()
+                    }
                     MenuBarController.shared.bind(session: session)
                     // F97: register session for App Intents dependency injection.
                     // Done here (not init()) because @State can't be read from App.init.
@@ -93,6 +85,7 @@ struct YawacApp: App {
                 .sheet(isPresented: $showShortcuts) {
                     KeyboardShortcutsView()
                 }
+                .id(ObjectIdentifier(session))
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
@@ -101,6 +94,7 @@ struct YawacApp: App {
                 Button("Log Out") {
                     Task { await session.logout() }
                 }
+                .disabled(!session.canLogOut)
                 .keyboardShortcut("Q", modifiers: [.command, .shift])
             }
             CommandMenu("Find") {
@@ -121,6 +115,7 @@ struct YawacApp: App {
 
         Settings {
             SettingsView()
+                .id(ObjectIdentifier(session))
                 .environment(translation)
                 .environment(session)
         }

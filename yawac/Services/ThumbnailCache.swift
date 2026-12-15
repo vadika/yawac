@@ -131,8 +131,6 @@ final class ThumbnailCache {
         let id = UUID()
         let task = Task {
             let image = await Task.detached(priority: .userInitiated) { () -> NSImage? in
-                if let url = AvatarCache.cachedURL(for: key),
-                   let image = decodedImage(fromFile: url.path, maxPixel: 200) { return image }
                 guard let url = await fetcher() else { return nil as NSImage? }
                 return decodedImage(fromFile: url.path, maxPixel: 200)
             }.value

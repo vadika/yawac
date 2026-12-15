@@ -1,11 +1,6 @@
 import XCTest
 @testable import yawac
 
-/// F104d — verifies `sendPendingAttachments` branches on the staged
-/// contact count: a single staged card keeps the existing
-/// `sendOneContact` path (single ContactMessage); ≥2 staged cards
-/// fire one `sendContacts` call so WhatsApp renders the bubble as a
-/// ContactsArrayMessage instead of N separate cards.
 @MainActor
 final class ConversationViewModelMultiContactSendTests: XCTestCase {
 
@@ -79,8 +74,7 @@ final class ConversationViewModelMultiContactSendTests: XCTestCase {
 
     func test_single_staged_contact_uses_sendContact() async throws {
         let client = try RecordingClient.make()
-        let vm = ConversationViewModel(chatJID: "1@s.whatsapp.net",
-                                       client: client)
+        let vm = try await sendingConversation(client: client)
         vm.stageContact(ContactPayload(
             jid: "11@s.whatsapp.net", displayName: "Anna",
             phone: "+11"))
@@ -91,8 +85,7 @@ final class ConversationViewModelMultiContactSendTests: XCTestCase {
 
     func test_two_staged_contacts_use_sendContacts() async throws {
         let client = try RecordingClient.make()
-        let vm = ConversationViewModel(chatJID: "1@s.whatsapp.net",
-                                       client: client)
+        let vm = try await sendingConversation(client: client)
         vm.stageContact(ContactPayload(
             jid: "11@s.whatsapp.net", displayName: "Anna",
             phone: "+11"))

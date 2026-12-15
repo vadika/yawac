@@ -39,6 +39,7 @@ struct UIMessage: Identifiable, Hashable, Sendable {
     let fromMe: Bool
     let timestamp: Date
     let body: Body
+    var hasMediaReference = false
     var quotedMessageID: String? = nil
     var albumID: String? = nil
     var albumIndex: Int? = nil
@@ -94,6 +95,15 @@ extension UIMessage {
         case delivered
         case read
         case played
+
+        init(delivery: String) {
+            switch delivery {
+            case "delivered": self = .delivered
+            case "played": self = .played
+            case "read": self = .read
+            default: self = .sent
+            }
+        }
 
         /// Monotone ordering for receipt-status resolution (higher wins).
         var sortOrder: Int {

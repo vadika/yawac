@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 import SwiftData
+import UserNotifications
 
 @Observable @MainActor
 final class SessionViewModel {
@@ -15,122 +16,46 @@ final class SessionViewModel {
     var state: State = .loading
     var persistenceError: String?
     var qrCode: String?
-    var client: WAClient?
+    var client: WAClient? {
+        didSet {
+            if oldValue !== client { directory = ContactDirectory(client: client) }
+        }
+    }
+    private(set) var directory = ContactDirectory()
     /// Pending join-request counts per group, surfaced in the chat list
     /// badge and admin panel header. Recreated when the WAClient is built
     /// in `boot()` so the store can fan out queue refreshes via the bridge.
     private(set) var joinRequestStore: JoinRequestStore = JoinRequestStore()
-    /// Container context supplied at application composition time.
-    @ObservationIgnored
-    var modelContext: ModelContext?
-    /// One-shot gate for the v0.8.1 history backfill — flipped to true on
-    /// the first HistorySync arrival (see ContentView, T12) and reset on
-    /// logout. UserDefaults-backed (matching `ChatListViewModel.deletedChats`
-    /// style) rather than `@AppStorage` because the property-wrapper
-    /// requires a SwiftUI view context and doesn't compose with the
-    /// `@Observable` macro here.
-    private static let historyBackfillCompletedKey = "historyBackfillCompleted"
-    var historyBackfillCompleted: Bool {
-        get { UserDefaults.standard.bool(forKey: Self.historyBackfillCompletedKey) }
-        set { UserDefaults.standard.set(newValue,
-                                        forKey: Self.historyBackfillCompletedKey) }
+    /// Absent until the linked phone has selected its own store.
+    private(set) var container: ModelContainer?
+    var modelContext: ModelContext? {
+        get { container?.mainContext }
+        set { container = newValue?.container }
+    }
+    private(set) var account: AccountStorage?
+    private(set) var avatars: AvatarCache?
+    private var storageRoot = AppPaths.support
+    private var ending = false
+    @ObservationIgnored var onLogout: (() -> Void)?
+
+    func preference(_ key: String) -> String {
+        guard let account, account.storeURL != AppPaths.messageStoreURL else { return key }
+        return key + "." + account.id
     }
 
-    /// User-triggered full history sync progress state. Read by the
-    /// AccountPanel "Full history sync" row to render a linear
-    /// ProgressView + counters while a backfill burst is in flight.
-    /// F28.
-    struct FullSyncState: Equatable {
-        var inFlight: Bool = false
-        /// Highest progress value seen during the current burst (phone may
-        /// report 100 on every ON_DEMAND chunk; we keep the max).
-        var progress: Int = 0
-        /// Number of contentful HistorySync chunks observed during the burst.
-        var chunks: Int = 0
-        /// Sum of per-chunk message counts during the burst.
-        var messages: Int = 0
-        /// F29: true once `startFullHistorySync` has run at least once
-        /// this app session. Lets the idle sublabel distinguish "never
-        /// tried" ("Pull older messages from phone") from "tried and
-        /// got nothing back" ("Phone replied with no new history").
-        var attempted: Bool = false
-        /// F39: per-message fresh / dupe counters bumped by
-        /// `ChatListViewModel.ingest`'s flush. Lets the AccountPanel
-        /// sublabel show "X new / Y already had" so the user can see
-        /// the rate of actually-new history vs. phone-side overlap
-        /// instead of guessing from the raw `chunks` count.
-        var fresh: Int = 0
-        var dupe: Int = 0
-        var completion: String?
-        var failure: String?
-    }
+    private(set) var recovery: RecoveryCoordinator?
+    var fullSync: RecoveryCoordinator.FullSyncState { recovery?.fullSync ?? .init() }
+    var historyBackfillCompleted: Bool { recovery?.historyBackfillCompleted ?? false }
 
-    /// Observable so the Settings row redraws on each chunk.
-    private var fullSyncState: FullSyncState = .init()
-    var fullSync: FullSyncState {
-        var state = fullSyncState
-        state.inFlight = fullSyncRun != nil
-        return state
-    }
-
-    private final class HistoryRun {
-        let id = UUID()
-        var task: Task<Void, Never>?
-        var timeout: Task<Void, Never>?
-        var cancellationReason = "Cancelled"
-    }
-    private var fullSyncRun: HistoryRun?
-    @ObservationIgnored private var gapSweepTask: Task<Void, Never>?
-    @ObservationIgnored private var initialHistoryTask: Task<Void, Never>?
-
-    struct HistoryAnchor: Sendable {
-        let jid: String
-        let msgID: String
-        let senderJID: String
-        let fromMe: Bool
-        let tsUnix: Int64
-    }
-    // Concrete scheduler seams keep tests independent of a phone and real minutes.
-    @ObservationIgnored var historySleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
-    @ObservationIgnored var historyTimeoutSleep: () async throws -> Void = { try await Task.sleep(for: .seconds(300)) }
-    @ObservationIgnored var historyAnchorLoader: (() async throws -> [HistoryAnchor])?
-    @ObservationIgnored var historyRequest: ((HistoryAnchor, Int) async throws -> Void)?
-    @ObservationIgnored var fullHistoryRequest: (() async throws -> Void)?
-
-    /// F67: process-lifetime dedupe set for media-retry IQ requests.
-    /// Previously `ConversationViewModel.retriesRequested` lived per-CVM
-    /// and got wiped on every chat-switch, so the same expired/broken
-    /// message issued a fresh `requestMediaRetry` IQ each time the user
-    /// re-opened its chat. Counter evidence (875 retries in one session,
-    /// ~17 chat-opens × ~50 broken media per chat) confirmed the
-    /// pattern. Lives on the session so all CVMs share the same set
-    /// for the process's lifetime; persisting across launches would
-    /// require SwiftData and isn't worth the complexity yet.
-    @ObservationIgnored var mediaRetryAttempted: Set<String> = []
-
-    /// A recent-history request wakes the primary phone. Keep automatic
-    /// recovery scoped to chats the user actually opens (plus newly joined
-    /// groups), and send at most one request per chat for this app session.
-    @ObservationIgnored private var recentHistoryRequestedJIDs: Set<String> = []
     /// Throttle for `didBecomeActive` refresh fan-out (30s).
     private var lastForegroundRefresh: Date?
     @ObservationIgnored
     nonisolated(unsafe) private var didBecomeActiveObserver: NSObjectProtocol?
-    /// Back-ref to the chat list VM so views (e.g. ConversationView) can
-    /// invoke side-effects like `markRead` without threading it through
-    /// every constructor. Set once from ContentView's boot path.
     var chatList: ChatListViewModel?
     weak var currentConversation: ConversationViewModel?
     var syncing: Bool = false
     var syncedConversations: Int = 0
-    var contactNames: [String: String] = [:]
-    /// Sum of `unread` across all chats. Driven by ChatListViewModel so
-    /// MenuBarExtra can flip between the idle (template) and active
-    /// (red-dot) menubar glyphs without subscribing to the chat list.
-    var totalUnread: Int = 0
-    /// Set by ChatListViewModel when a chat is deleted so ContentView can
-    /// clear the detail selection if that chat was open. Consumed + cleared
-    /// by ContentView via `.onChange`.
+    var totalUnread: Int { chatList?.totalUnread ?? 0 }
     var deletedChatJID: String?
     /// F97: Search shortcut payload. SearchMessagesIntent writes the
     /// query string here; ContentView observes and applies to the
@@ -146,17 +71,6 @@ final class SessionViewModel {
     /// JIDs (bare) the user has blocked. Seeded from the server via
     /// `loadBlocklist()` on connect; updated by BlocklistChanged events.
     private(set) var blockedJIDs: Set<String> = []
-
-    /// Bare phone-digit prefix of the paired account's JID
-    /// (e.g. `"5550100"` for `"5550100@s.whatsapp.net"`). Empty string
-    /// when not signed in. Used by the mute notification gate so an
-    /// `@<digits>` mention in a muted group still pierces the mute.
-    var ownPhoneDigits: String {
-        guard let jid = client?.ownJID, let at = jid.firstIndex(of: "@") else {
-            return ""
-        }
-        return String(jid[..<at])
-    }
 
     enum Connection { case connecting, online, offline }
     /// Runtime socket health, independent of the pairing `state`.
@@ -271,12 +185,10 @@ final class SessionViewModel {
     @ObservationIgnored
     private var didRebootstrapMessageIndex: Bool = false
 
-    /// Coalesces the `.historySync` reconcile fan-out (F19). Initial sync
-    /// delivers a burst of HistorySync events; we collapse the burst into
-    /// a single 250 ms-debounced flush so we don't run the CGo
-    /// `listContacts` round-trip + four reconcile passes per event.
-    @ObservationIgnored
-    private var historySyncFlush: Task<Void, Never>?
+    @ObservationIgnored private var sidebarRefresh: Task<Void, Never>?
+    private enum RefreshReason { case connected, historySync }
+    @ObservationIgnored private var nextRefresh: RefreshReason?
+    @ObservationIgnored private var blocklistTask: Task<Void, Never>?
 
     /// Per-peer presence. `online == true` → currently connected.
     /// `lastSeen` is seconds-since-epoch when peer went offline; 0 means
@@ -344,109 +256,8 @@ final class SessionViewModel {
         pendingJumpMessageID = messageID
     }
 
-    func ingestContacts(_ cs: [BridgeContact]) {
-        for c in cs {
-            // F48: skip empty names + bare-normalize the key.
-            // 1. Empty `c.name` arrives during the first few seconds
-            //    after `addContact` — whatsmeow hasn't echoed the
-            //    locally-set name back yet. Writing "" here clobbered
-            //    the just-set "Boris Tobotras" that `applyIncomingContact`
-            //    deposited at `contactNames[bare]`, leaving the
-            //    conversation header + inspector pane showing the raw
-            //    JID until the next sync cycle.
-            // 2. `JIDNormalize.bare` must match the read path in
-            //    `displayName(for:)` (line 298) — otherwise a device-
-            //    suffixed sender JID and a bare contact key never
-            //    collide and the lookup falls through to the prefix.
-            let bare = JIDNormalize.bare(c.jid)
-            if !c.name.isEmpty {
-                contactNames[bare] = c.name
-            }
-            // A non-empty FullName means a saved address-book contact (vs a
-            // push-name-only acquaintance). Drives the "Add to contacts…" vs
-            // "Edit name…" menu label.
-            if let full = c.fullName, !full.isEmpty {
-                savedContactJIDs.insert(bare)
-            }
-        }
-    }
-
-    /// JIDs (bare) that are saved address-book contacts (have a FullName).
-    private(set) var savedContactJIDs: Set<String> = []
-
-    func isSavedContact(_ jid: String) -> Bool {
-        savedContactJIDs.contains(JIDNormalize.bare(jid))
-    }
-
-    /// Mark a JID as a saved contact after a successful add/edit, so the
-    /// menu label flips without waiting for the next contact sync.
-    func markSavedContact(_ jid: String) {
-        savedContactJIDs.insert(JIDNormalize.bare(jid))
-    }
-
-    func ingestGroups(_ gs: [BridgeGroupModel]) {
-        for g in gs where !g.name.isEmpty { contactNames[g.jid] = g.name }
-    }
-
-    /// Overwrites the recorded display name for `jid` (group rename
-    /// from inspector / phone). Stronger than `ingestPushName` —
-    /// unconditional replacement.
-    func setContactNameOverride(jid: String, name: String) {
-        guard !name.isEmpty else { return }
-        contactNames[JIDNormalize.bare(jid)] = name
-    }
-
-    /// Records a sender's push-name (the name they set on their phone)
-    /// against their JID. Lower priority than explicit contact names —
-    /// only inserted when no other name is known. Mirrors the entry
-    /// across every form whatsmeow knows for this person (bare,
-    /// canonical PN, reverse-resolved LID) so a 1:1 push-name carried
-    /// on `<phone>@s.whatsapp.net` also resolves the same person's
-    /// group sender `<lid>@lid` (and vice versa) — without this every
-    /// group bubble for a 1:1 contact fell back to the bare LID
-    /// digits because the name lived only on the PN key.
-    func ingestPushName(jid: String, name: String?) {
-        guard let name, !name.isEmpty else { return }
-        for key in JIDNormalize.allForms(jid, client: client) {
-            if contactNames[key] == nil { contactNames[key] = name }
-        }
-    }
-
     func displayName(for jid: String) -> String {
-        if jid == "status@broadcast" { return "Status updates" }
-        if jid.hasSuffix("@broadcast") { return "Broadcast" }
-        // Senders in groups arrive with a `:<device>` suffix that the
-        // contact map is keyed without — strip before lookup, then also
-        // try the LID→PN canonical form for `@lid` senders.
-        let bare = JIDNormalize.bare(jid)
-        if let n = contactNames[bare] { return n }
-        let canonical = JIDNormalize.canonical(jid, client: client)
-        if canonical != bare, let n = contactNames[canonical] { return n }
-        // F123: reverse direction — whatsmeow keys some contact rows
-        // (pushnames) under the @lid form while the chat is PN-keyed,
-        // so a PN lookup must also try its LID counterpart.
-        if bare.hasSuffix("@s.whatsapp.net"), let client {
-            let lid = JIDNormalize.bare(client.resolvePNToLID(bare))
-            if lid != bare, let n = contactNames[lid] { return n }
-        }
-        // F60: protocol-limit fallback. For @lid senders with a known
-        // LID→PN mapping but no push-name anywhere (silent group
-        // member, no prior interaction with this account — whatsmeow's
-        // Contacts row exists but with empty name fields, and the
-        // server has no API to fetch push-names for arbitrary JIDs),
-        // prefer the PN prefix over the random 15-digit @lid number.
-        // "+3725060015" reads as a recognizable phone number; the
-        // @lid form looks like garbage.
-        let fallbackJID = (canonical != bare) ? canonical : bare
-        if let at = fallbackJID.firstIndex(of: "@") {
-            let prefix = String(fallbackJID[..<at])
-            if fallbackJID.hasSuffix("@s.whatsapp.net"),
-               prefix.allSatisfy(\.isNumber) {
-                return "+" + prefix
-            }
-            return prefix
-        }
-        return fallbackJID
+        directory.displayName(for: jid)
     }
 
     /// True when `jid` resolves to the paired account's own JID (i.e. the
@@ -493,9 +304,11 @@ final class SessionViewModel {
     /// gomobile IQ blocks) and replace the local set.
     func loadBlocklist() {
         guard let client else { return }
-        Task { @MainActor [weak self] in
+        blocklistTask?.cancel()
+        blocklistTask = Task { [weak self] in
             do {
                 let jids = try await Task.detached { try client.listBlocked() }.value
+                guard !Task.isCancelled, self?.client === client else { return }
                 self?.blockedJIDs = Set(jids.map { JIDNormalize.bare($0) })
             } catch {
                 NSLog("[yawac/blocklist] loadBlocklist failed: %@",
@@ -504,52 +317,27 @@ final class SessionViewModel {
         }
     }
 
-    /// Debounced `.historySync` reconcile pass (F19). Initial sync delivers
-    /// a burst of HistorySync events; previously each one ran the CGo
-    /// `listContacts` round-trip + name resolve + merge + ingest + three
-    /// reconcile passes + a blocklist IQ inline on the MainActor
-    /// event-stream consumer. Coalesce the burst into one flush after a
-    /// 250 ms quiet period, and lift the bridge call off MainActor so the
-    /// marshal/unmarshal of a potentially large contacts array doesn't
-    /// block UI updates.
-    func scheduleHistorySyncReconcile(client: WAClient,
-                                      vm: ChatListViewModel) {
-        if historySyncFlush != nil { return }
-        // F37: during a user-triggered full-history sync, the
-        // 250-ms-debounced reconcile (6 passes over 1033 chats +
-        // SwiftData upserts per pass) was firing repeatedly — a major
-        // main-thread chew that survived the F37/F37v2 sidebar fix.
-        // Stretch the debounce to 5 s during sync so reconcile fires
-        // a handful of times instead of dozens.
-        let debounceMs: UInt64 = fullSync.inFlight ? 5000 : 250
-        historySyncFlush = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(debounceMs)) } catch { return }
-            guard let self, !Task.isCancelled, self.client === client else { return }
-            defer { if self.client === client { self.historySyncFlush = nil } }
-            // CGo bridge call off MainActor — listContacts marshals a
-            // potentially large array.
-            let contacts = await Task.detached(priority: .userInitiated) {
-                () -> [BridgeContact] in
-                (try? client.listContacts()) ?? []
-            }.value
-            guard !Task.isCancelled, self.client === client else { return }
-            // Groups list lands incomplete on initial app-state sync; re-fetch
-            // during the coalesced reconcile so JID-stubbed chats get their
-            // real names + community flags.
-            let groups = await Task.detached(priority: .userInitiated) {
-                () -> [BridgeGroupModel] in
-                (try? client.listGroups()) ?? []
-            }.value
-            guard !Task.isCancelled, self.client === client else { return }
-            vm.resolveNames(contacts)
-            vm.mergeContacts(contacts)
-            self.ingestContacts(contacts)
-            vm.mergeGroups(groups)
-            self.ingestGroups(groups)
-            vm.reconcilePinsWithStore()
-            vm.reconcileMutedWithStore()
-            vm.reconcileLIDDuplicates()
-            self.loadBlocklist()
+    // Collapse a history burst into one pass. Events during a bridge read
+    // need a trailing pass because the snapshot can predate those events.
+    private func scheduleSidebarRefresh(_ reason: RefreshReason) {
+        guard let list = chatList, let writer = messageWriter else { return }
+        if nextRefresh != .connected { nextRefresh = reason }
+        guard sidebarRefresh == nil else { return }
+        sidebarRefresh = Task { [weak self] in
+            guard let self else { return }
+            defer { sidebarRefresh = nil }
+            while let reason = nextRefresh, !Task.isCancelled {
+                if reason == .historySync {
+                    let delay: Duration = fullSync.inFlight ? .seconds(5) : .milliseconds(250)
+                    do { try await Task.sleep(for: delay) } catch { return }
+                }
+                let connected = nextRefresh == .connected
+                nextRefresh = nil
+                loadBlocklist()
+                do { try await list.refresh(writer: writer) }
+                catch { persistenceError = error.localizedDescription }
+                if connected, !Task.isCancelled { await refreshAllAdminApprovalGroups() }
+            }
         }
     }
 
@@ -626,7 +414,7 @@ final class SessionViewModel {
     }
 
     init(container: ModelContainer? = nil) {
-        self.modelContext = container?.mainContext
+        self.container = container
         // App foreground → opportunistic refresh of admin approval queues,
         // throttled to one fan-out per 30s so a rapid window-cycle doesn't
         // hammer the bridge.
@@ -653,43 +441,26 @@ final class SessionViewModel {
 
     @ObservationIgnored private var booting = false
     @ObservationIgnored private var pushNameTask: Task<Void, Never>?
-    @ObservationIgnored private var directoryTask: Task<Void, Never>?
     private(set) var messageWriter: MessageWriter?
     @ObservationIgnored private var admittingEvents = false
 
     func boot() async {
-        guard !booting, client == nil else { return }
+        guard !booting, client == nil, !ending else { return }
         booting = true
         defer { booting = false }
         do {
             let url = try AppPaths.databaseURL()
-            let c = try WAClient(dbPath: url.path)
-            guard let container = modelContext?.container else {
-                throw WAClient.WAError.bridgeFailure("Message store is not configured")
+            var device = try WAClient(dbPath: url.path)
+            if !device.isLoggedIn, url.lastPathComponent == "yawac.sqlite" {
+                device.close()
+                device = try WAClient(dbPath: AppPaths.newDeviceDatabase(root: AppPaths.support).path)
             }
-            await prepare(client: c, container: container)
-            // Rebind the join-request store now that the bridge client exists.
-            // The fetch closure is immutable on the store, so we swap the instance.
-            self.joinRequestStore = JoinRequestStore { chatJID in
-                try c.getGroupJoinRequests(chatJID: chatJID)
-            }
-            // Websocket connect can stall on slow networks; keep it off MainActor.
+            let c = device
+            try await start(client: c, root: AppPaths.support)
+            guard !ending else { return }
             try await Task.detached(priority: .userInitiated) { try c.connect() }.value
-            guard client === c, admittingEvents else { return }
-            self.state = c.isLoggedIn ? .ready : .needsPair
-            hydratePushNamesFromStore()
-            directoryTask = Task { [weak self] in
-                guard let self, let vm = self.chatList else { return }
-                let groups = await Task.detached { (try? c.listGroups()) ?? [] }.value
-                guard !Task.isCancelled, self.client === c else { return }
-                vm.mergeGroups(groups)
-                self.ingestGroups(groups)
-                let contacts = await Task.detached { (try? c.listContacts()) ?? [] }.value
-                guard !Task.isCancelled, self.client === c else { return }
-                vm.resolveNames(contacts)
-                vm.mergeContacts(contacts)
-                self.ingestContacts(contacts)
-            }
+            guard client === c, admittingEvents, !ending else { return }
+            if state == .loading { state = account == nil ? .needsPair : .ready }
             let monitor = ConnectivityMonitor(
                 isReady: { [weak self] in self?.state == .ready },
                 isConnected: { [weak self] in self?.client?.connected ?? false },
@@ -702,11 +473,41 @@ final class SessionViewModel {
             monitor.start()
             self.connectivity = monitor
         } catch {
+            guard !ending else { return }
+            await stopSessionWork()
             state = .error(error.localizedDescription)
         }
     }
 
-    /// Rebuilds the in-memory contactNames map from persisted push names
+    func start(client: WAClient, root: URL) async throws {
+        storageRoot = root
+        let jid = client.ownJID
+        try AccountStorage.bindLegacyStore(at: root, linkedJID: jid,
+                                           cachedJID: UserDefaults.standard.string(forKey: "messageIndexOwnBareJID"))
+        self.client = client
+        if !jid.isEmpty { try await activate(client: client, jid: jid) }
+        guard !ending else { return }
+        admittingEvents = true
+        consumeEvents()
+    }
+
+    private func activate(client: WAClient, jid: String) async throws {
+        let storage = try AccountStorage(jid: jid, root: storageRoot)
+        if let account {
+            guard account.id == storage.id else {
+                throw WAClient.WAError.bridgeFailure("Account changed during an active session.")
+            }
+            return
+        }
+        let container = try storage.open()
+        account = storage
+        joinRequestStore = JoinRequestStore { try client.getGroupJoinRequests(chatJID: $0) }
+        await install(client: client, container: container, beforeSave: {})
+        guard !ending else { return }
+        hydratePushNamesFromStore()
+    }
+
+    /// Restores the directory from persisted push names
     /// captured on prior sessions so cold-start renders names instead of
     /// raw user ids — even for chats the user never opens this session.
     private func hydratePushNamesFromStore() {
@@ -719,79 +520,131 @@ final class SessionViewModel {
                 }, uniquingKeysWith: { _, latest in latest })
             }.value
             guard let self, !Task.isCancelled, client === source, admittingEvents else { return }
-            for (key, name) in fresh where contactNames[key] == nil { contactNames[key] = name }
+            directory.restorePushNames(fresh)
         }
     }
 
-    /// Register before connecting: the stream buffers while local bootstrap runs.
-    func prepare(client: WAClient, container: ModelContainer) async {
+    /// Start the single consumer before connecting the bridge.
+    func prepare(client: WAClient, container: ModelContainer,
+                 beforeSave: @escaping @Sendable () throws -> Void = {}) async {
         await stopSessionWork()
         self.client = client
-        modelContext = container.mainContext
+        await install(client: client, container: container, beforeSave: beforeSave)
+        admittingEvents = true
+        consumeEvents()
+    }
+
+    private func install(client: WAClient, container: ModelContainer,
+                         beforeSave: @escaping @Sendable () throws -> Void) async {
+        self.container = container
+        recovery = RecoveryCoordinator(client: client, container: container, preference: preference) { [weak self] in
+            await self?.flushPendingWrites()
+        }
         didRebootstrapMessageIndex = false
-        let storeURL = container.configurations.first!.url
-        let index = storeURL == AppPaths.messageStoreURL ? MessageIndex.shared : MessageIndex(storeURL: storeURL)
-        let writer = MessageWriter(container: container, index: index,
+        let writer = MessageWriter(container: container, beforeSave: beforeSave,
                                    canonicalize: { JIDNormalize.canonical($0, client: client) })
         messageWriter = writer
+        avatars = AvatarCache(mediaBase: writer.media.baseDir)
         if !AppPaths.isRunningTests { await writer.maintainStore() }
         do { try await writer.prepareChats() } catch { persistenceError = error.localizedDescription }
         await writer.configureIndex(ownJID: client.ownJID, ownPushName: client.ownPushName)
-        let list = ChatListViewModel(client: client, context: container.mainContext, bootstrap: false)
-        list.session = self
+        let list = ChatListViewModel(
+            client: client, context: container.mainContext, bootstrap: false,
+            directory: directory, joinRequests: joinRequestStore,
+            notificationAccount: { [weak self] in
+                guard let self, self.client === client, state == .ready else { return nil }
+                return account?.id
+            },
+            onDelete: { [weak self] jid in
+                guard self?.client === client else { return }
+                self?.purgeChat(jid)
+            })
         chatList = list
         await list.runBootstrap()
-        admittingEvents = true
-        consumeEvents()
     }
 
     private func consumeEvents() {
         guard let client else { return }
         eventTask?.cancel()
-        let stream = client.eventStream()
-        eventTask = Task { @MainActor [weak self] in
-            for await event in stream {
-                guard !Task.isCancelled, self?.client === client else { return }
-                self?.receive(event)
+        let deliver: @Sendable ([WAClient.Event]) async -> Void = { @MainActor [weak self, weak client] batch in
+            guard let self, let client else { return }
+            for event in batch {
+                guard !Task.isCancelled, self.client === client else { return }
+                await self.receive(event)
             }
+        }
+        eventTask = Task.detached(priority: .userInitiated) { [bus = client.bus] in
+            await WAClient.consume(bus, deliver: deliver)
         }
     }
 
+    var canLogOut: Bool {
+        guard !ending, let client else { return false }
+        if case .error = state { return client.isLoggedIn }
+        return state == .ready
+    }
+
     func logout() async {
+        guard !ending, let client else { return }
+        beginLogout()
+        await finishLogout(client: client, remote: false)
+    }
+
+    private func beginLogout() {
+        ending = true
+        admittingEvents = false
+        state = .loading
+        qrCode = nil
         pendingWhatsAppLink = nil
         pendingURLDraft = nil
         urlShareText = nil
         urlOpenError = nil
-        await stopSessionWork()
-        messageWriter = nil
-        chatList = nil
-        currentConversation = nil
-        // Re-arm the v0.8.1 one-shot history backfill so the next pairing
-        // session re-runs it against whatever state the new account has.
-        historyBackfillCompleted = false
-        recentHistoryRequestedJIDs.removeAll()
-        if let client {
-            await Task.detached(priority: .userInitiated) {
-                try? client.logout()
-            }.value
-        }
-        client = nil
-        qrCode = nil
         syncWatchdog?.cancel()
-        syncing = false
-        syncedConversations = 0
         offlineWatchdog?.cancel()
-        offlineWatchdog = nil
-        connection = .connecting
         connectivity?.stop()
         connectivity = nil
-        state = .loading
-        eventTask?.cancel()
-        eventTask = nil
-        await boot()
+        if !AppPaths.isRunningTests {
+            MenuBarController.shared.dismissQuickSend()
+            UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
+            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        }
     }
 
-    private func handleSessionState(_ event: WAClient.Event) {
+    private func finishLogout(client: WAClient, remote: Bool) async {
+        await stopSessionWork()
+        chatList = nil
+        messageWriter = nil
+        container = nil
+        avatars = nil
+        account = nil
+        joinRequestStore = JoinRequestStore()
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                if !remote { try client.logout() }
+                client.close()
+            }.value
+        } catch {
+            ending = false
+            state = .error("Could not log out. Retry from the Account menu. " + error.localizedDescription)
+            return
+        }
+        self.client = nil
+        do {
+            try AppPaths.newDeviceDatabase(root: storageRoot)
+        } catch {
+            state = .error("Could not prepare a new device. " + error.localizedDescription)
+            return
+        }
+        state = .needsPair
+        let restart = onLogout
+        onLogout = nil
+        restart?()
+    }
+
+    private func applyControl(_ event: WAClient.Event) {
+        func canonical(_ jid: String) -> String { JIDNormalize.canonical(jid, client: client) }
+        func date(_ seconds: Int64) -> Date { Date(timeIntervalSince1970: Double(seconds)) }
+
         switch event {
         case .qr(let code):
             qrCode = code
@@ -803,6 +656,7 @@ final class SessionViewModel {
             qrCode = nil
             state = .ready
             markConnected()
+            scheduleSidebarRefresh(.connected)
             syncing = true
             armSyncWatchdog()
             if !didRebootstrapMessageIndex, let client, let writer = messageWriter {
@@ -818,21 +672,14 @@ final class SessionViewModel {
                     try? client.sendPresence(available: true)
                 }
             }
-            // Seed pending join-request counts for every admin approval
-            // group so the chat-list badge is correct as soon as the
-            // sidebar renders post-connect.
-            Task { await self.refreshAllAdminApprovalGroups() }
-            // Initial account backfill stays gated by the first contentful chunk.
-            initialHistoryTask?.cancel()
-            initialHistoryTask = Task { await self.requestHistoryBackfillIfNeeded() }
-            // F119: recover quoted-but-missing originals from the phone.
-            gapSweepTask?.cancel()
-            gapSweepTask = Task { await self.runGapSweepIfNeeded() }
+            recovery?.connected()
         case .joinApprovalModeChanged(let chatJID, let on, _, _):
+            let jid = canonical(chatJID)
+            chatList?.applyIncomingJoinApprovalMode(chatJID: jid, on: on)
             if on {
-                Task { await self.joinRequestStore.refresh(chatJID: chatJID) }
+                Task { [joinRequestStore] in await joinRequestStore.refresh(chatJID: jid) }
             } else {
-                self.joinRequestStore.clear(chatJID: chatJID)
+                joinRequestStore.clear(chatJID: jid)
             }
         case .historySync(let syncType, let n, let progress, _, let chunkMessages):
             // F92 hardening (v0.10.24): trace ON_DEMAND chunks so we
@@ -844,84 +691,127 @@ final class SessionViewModel {
                 NSLog("[yawac/catchup] received ON_DEMAND chunk progress=%d chunkMessages=%d conversations=%d",
                       progress, chunkMessages, n)
             }
+            scheduleSidebarRefresh(.historySync)
             syncedConversations += n
             armSyncWatchdog()
-            if fullSync.inFlight {
-                // Only count chunks that actually carry conversation messages.
-                // PUSH_NAME / INITIAL_STATUS_V3 / NON_BLOCKING_DATA arrive
-                // alongside but shouldn't bump the counters. Same gate F26
-                // uses for the one-shot UserDefaults flag.
-                let contentful: Set<String> = [
-                    "INITIAL_BOOTSTRAP", "RECENT", "FULL", "ON_DEMAND",
-                ]
-                if contentful.contains(syncType) {
-                    fullSyncState.progress = max(fullSync.progress, progress)
-                    fullSyncState.chunks += 1
-                    fullSyncState.messages += chunkMessages
-                    armFullSyncTimeout()  // re-arm silence window
-                    // F29: removed the `progress >= 100` auto-clear.
-                    // Phone reports progress=100 on every ON_DEMAND chunk
-                    // (and on intermediate RECENT chunks too), so the
-                    // 60s silence-timeout is the only honest signal that
-                    // the burst is over. Auto-clearing on >=100 made the
-                    // second tap "blink" — phone replied with a single
-                    // progress=100 chunk and the row went back to idle
-                    // before SwiftUI even animated the ProgressView in.
-                }
-            }
-        case .loggedOut:
-            state = .needsPair
-            syncWatchdog?.cancel()
-            syncing = false
+            recovery?.receivedChunk(type: syncType, progress: progress, messages: chunkMessages)
         case .disconnected:
+            recovery?.disconnected()
             markDisconnected()
-        case .message(let m):
-            // Capture pushName globally so closed chats also build the
-            // contactNames map — otherwise senders are only learned when
-            // their chat happens to be open.
-            ingestPushName(jid: m.senderJID, name: m.senderPushName)
-        case .groupJoined(let group, _, _):
-            ingestGroups([group])
-            Task { await self.requestRecentHistoryIfNeeded(for: group.jid) }
+        case .chatPresence(let chat, _, let typing):
+            if let conversation = currentConversation,
+               JIDNormalize.same(chat, conversation.chatJID, client: client) {
+                conversation.setPeerTyping(typing)
+            }
+            if typing, !chat.hasSuffix("@g.us") { markOnline(jid: chat) }
+        case .presence(let jid, let online, let lastSeen):
+            ingestPresence(jid: jid, online: online, lastSeen: lastSeen)
+        case .chatPinned(let jid, let pinned, let ts):
+            chatList?.applyIncomingChatPin(chatJID: canonical(jid), pinned: pinned, at: date(ts))
+        case .chatMuted(let jid, let ms, let ts):
+            chatList?.applyIncomingMute(chatJID: canonical(jid), mutedUntil: ChatListViewModel.muteDate(ms), at: date(ts))
+        case .chatArchived(let jid, let archived, _):
+            chatList?.applyIncomingArchive(chatJID: canonical(jid), archived: archived)
+        case .contactUpdated(let jid, let fullName, _):
+            chatList?.applyIncomingContact(jid: canonical(jid), fullName: fullName)
+        case .pushNames(let names):
+            for (jid, name) in names { directory.ingestPushName(jid: jid, name: name) }
+        case .blocklistChanged(let action, let changes):
+            applyBlocklistChange(action: action, changes: changes)
+        case .historyConversation(let jid, let name, let ts):
+            chatList?.applyHistoryConversation(chatJID: canonical(jid), name: name, at: date(ts))
+        case .fullHistorySyncResponse(let requestID, let responseCode):
+            NSLog("[yawac/catchup] decoded primary response request=%@ code=%@", requestID, responseCode)
+        case .groupInfoChanged(let jid, let name, let description, let ts):
+            chatList?.applyIncomingGroupInfo(chatJID: canonical(jid), name: name.isEmpty ? nil : name,
+                                             description: description.isEmpty ? nil : description, at: date(ts))
+        case .groupParticipantsChanged(let jid, let action, _, let jids, let ts):
+            chatList?.applyGroupParticipantsChange(chatJID: canonical(jid), action: action, jids: jids, at: date(ts))
+        case .groupAnnounceChanged(let jid, let on, _, _):
+            chatList?.applyGroupAnnounce(chatJID: canonical(jid), on: on)
+        case .groupLockedChanged(let jid, let on, _, _):
+            chatList?.applyGroupLocked(chatJID: canonical(jid), on: on)
+        case .groupMemberAddModeChanged(let jid, let allMembersCanAdd, _, _):
+            chatList?.applyGroupMemberAddMode(chatJID: canonical(jid), allMembersCanAdd: allMembersCanAdd)
+        case .ephemeralTimerChanged(let jid, let seconds, _, let timestamp):
+            chatList?.applyEphemeralTimer(chatJID: canonical(jid), seconds: seconds, timestamp: timestamp)
+        case .groupJoined(let group, _, let ts):
+            chatList?.mergeJoinedGroup(group, at: date(ts))
+            Task { [recovery] in await recovery?.requestRecentHistoryIfNeeded(for: group.jid) }
         default:
             break
         }
     }
 
 
-    @ObservationIgnored private var pendingWrites: [(WAClient.Event, MessageWriter.Operation)] = []
-    @ObservationIgnored private var writeFlushTask: Task<Void, Never>?
-    @ObservationIgnored private var writing = false
+    static let writeBatchLimit = 256
+    @ObservationIgnored private var pendingWrites: [MessageWriter.Operation] = []
+    @ObservationIgnored private var scheduledFlush: Task<Void, Never>?
+    @ObservationIgnored private var activeFlush: Task<Void, Never>?
+    @ObservationIgnored private var deletionPending = false
 
-    func receive(_ event: WAClient.Event) {
-        guard admittingEvents else { return }
+    func receive(_ event: WAClient.Event) async {
+        // A pending local deletion must commit before testing replay eligibility.
+        if deletionPending { await flushPendingWrites() }
+        guard admittingEvents, !Task.isCancelled, let client else { return }
+        if case .loggedOut = event {
+            beginLogout()
+            // The consumer cannot await its own termination.
+            Task { await self.finishLogout(client: client, remote: true) }
+            return
+        }
+        if case .qr = event {
+            guard account == nil else { return }
+            await flushPendingWrites()
+            if admittingEvents { applyControl(event) }
+            return
+        }
+        let needsIdentity: Bool
+        switch event {
+        case .connected, .pairSuccess: needsIdentity = true
+        default: needsIdentity = false
+        }
+        if messageWriter == nil || (needsIdentity && account != nil) {
+            let jid = client.ownJID
+            guard !jid.isEmpty || needsIdentity else { return }
+            do {
+                try await activate(client: client, jid: jid)
+            } catch {
+                admittingEvents = false
+                client.bus.finish()
+                state = .error(error.localizedDescription)
+                return
+            }
+            guard admittingEvents, !Task.isCancelled else { return }
+        }
         switch event {
         case .message(let message):
             guard chatList?.accepts(message) == true else { return }
-            enqueue(event, operation: .message(message))
-        case .chatDeleted(let jid, _):
-            let canonical = JIDNormalize.canonical(jid, client: client)
-            chatList?.hideDeletedChat(canonical)
-            enqueue(event, operation: .purgeChat(canonical))
+            enqueue(.message(message))
+        case .chatDeleted(let jid, let timestamp):
+            purgeChat(JIDNormalize.canonical(jid, client: client),
+                      at: timestamp > 0 ? Double(timestamp) : Date().timeIntervalSince1970)
         case .reaction(let reaction):
-            enqueue(event, operation: .reaction(reaction))
+            enqueue(.reaction(reaction))
         case .receipt(let receipt):
-            enqueue(event, operation: .receipt(receipt))
-        case .pollVote(let chat, let message, let voter, let hashes):
-            enqueue(event, operation: .vote(chat: chat, message: message, voter: voter, hashes: hashes, at: .now))
+            enqueue(.receipt(receipt))
+        case .pollVote(let chat, let message, let voter, let hashes, let timestamp):
+            enqueue(.vote(chat: chat, message: message, voter: voter, hashes: hashes,
+                          at: Date(timeIntervalSince1970: Double(timestamp))))
         case .mediaRetry(let id, let ok, let path, _):
-            if ok, let path, !path.isEmpty {
-                enqueue(event, operation: .mutation(.mediaRetry(id: id, directPath: path)))
-            } else {
-                enqueue(event, operation: .mutation(.mediaExpired(id: id, expired: true)))
-            }
+            enqueue(.mutation(.mediaRetry(id: id, directPath: ok && path?.isEmpty == false ? path : nil)))
         default:
             if let mutation = Self.mutation(for: event) {
-                enqueue(event, operation: .mutation(mutation))
+                enqueue(.mutation(mutation))
             } else {
-                handleSessionState(event)
-                applyPresentation(event)
+                // Metadata and connection changes cannot overtake preceding writes.
+                await flushPendingWrites()
+                guard admittingEvents, !Task.isCancelled else { return }
+                applyControl(event)
             }
+        }
+        if pendingWrites.count >= Self.writeBatchLimit || deletionPending {
+            await flushPendingWrites()
         }
     }
 
@@ -941,57 +831,71 @@ final class SessionViewModel {
         }
     }
 
-    func purgeChat(_ jid: String) {
-        enqueue(.unknown(kind: "local chat deletion", payload: ""), operation: .purgeChat(jid))
+    func purgeChat(_ jid: String, at timestamp: TimeInterval = Date().timeIntervalSince1970) {
+        guard admittingEvents else { return }
+        deletionPending = true
+        enqueue(.purgeChat(jid, at: timestamp))
     }
 
-    private func enqueue(_ event: WAClient.Event, operation: MessageWriter.Operation) {
-        pendingWrites.append((event, operation))
-        guard writeFlushTask == nil else { return }
+    private func enqueue(_ operation: MessageWriter.Operation) {
+        pendingWrites.append(operation)
+        guard scheduledFlush == nil, activeFlush == nil else { return }
         let delay: Duration = fullSync.inFlight ? .milliseconds(500) : .milliseconds(50)
-        writeFlushTask = Task { [weak self] in
+        scheduledFlush = Task { [weak self] in
             do { try await Task.sleep(for: delay) } catch { return }
-            await self?.flushWrites()
+            self?.scheduledFlush = nil
+            await self?.flushPendingWrites()
         }
     }
 
-    func flushWrites() async {
-        // Awaiting the existing task is handled by flushPendingWrites below;
-        // only one drain may enter the writer at a time.
-        guard !writing else { return }
-        writing = true
-        defer { writing = false; writeFlushTask = nil }
+    func flushPendingWrites() async {
+        scheduledFlush?.cancel()
+        scheduledFlush = nil
+        if let activeFlush { await activeFlush.value; return }
+        guard !pendingWrites.isEmpty else { return }
+        let drain = Task { await self.flushWrites() }
+        activeFlush = drain
+        await drain.value
+    }
+
+    private func flushWrites() async {
+        defer { activeFlush = nil; deletionPending = false }
         while !pendingWrites.isEmpty, let writer = messageWriter {
             let batch = pendingWrites
-            pendingWrites.removeAll(keepingCapacity: true)
+            pendingWrites = []
             do {
-                let commit = try await writer.write(batch.map { $0.1 })
+                let commit = try await writer.write(batch)
                 guard messageWriter === writer else { return }
-                let messages = batch.compactMap { event, _ -> BridgeMessage? in
-                    if case .message(let message) = event { return message }; return nil
-                }
-                publish(commit, incoming: messages)
-                for (event, _) in batch {
-                    handleSessionState(event)
-                    applyPresentation(event)
-                }
+                publish(commit)
             } catch {
                 persistenceError = error.localizedDescription
             }
         }
     }
 
-    func flushPendingWrites() async {
-        if let task = writeFlushTask { await task.value }
-        if !pendingWrites.isEmpty { await flushWrites() }
-    }
-
-    private func publish(_ commit: MessageWriter.Commit, incoming: [BridgeMessage]) {
-        let changedIDs = Set(commit.changed.map(\.id))
-        let surviving = zip(incoming, commit.received).filter { changedIDs.contains($0.0.id) }
-        chatList?.applyCommittedMessages(surviving.map { $0.0 }, outcomes: surviving.map { $0.1 }, previews: commit.previews)
-        for jid in commit.deletedChats { chatList?.hideDeletedChat(jid) }
-        currentConversation?.applyCommitted(commit.changed, incoming: incoming)
+    private func publish(_ commit: MessageWriter.Commit) {
+        recovery?.committed(commit.received)
+        for (jid, timestamp) in commit.deletedChats {
+            chatList?.hideDeletedChat(jid, at: timestamp)
+            deletedChatJID = jid
+        }
+        if !commit.received.isEmpty || !commit.previews.isEmpty {
+            chatList?.applyCommittedMessages(commit.received, previews: commit.previews)
+        }
+        currentConversation?.applyCommitted(commit)
+        for outcome in commit.received where !outcome.deleted {
+            let message = outcome.message
+            directory.ingestPushName(jid: message.senderJID, name: message.senderPushName)
+            if !message.fromMe, !outcome.canonicalChatJID.hasSuffix("@g.us") {
+                markOnline(jid: outcome.canonicalChatJID)
+            }
+        }
+        for reaction in commit.reactions {
+            chatList?.notifyReaction(reaction)
+            if reaction.senderJID != "me", !reaction.chatJID.hasSuffix("@g.us") {
+                markOnline(jid: reaction.chatJID)
+            }
+        }
     }
 
     func commit(_ operation: MessageWriter.Operation, from source: WAClient) async throws -> MessageWriter.Commit {
@@ -1001,7 +905,7 @@ final class SessionViewModel {
         await flushPendingWrites()
         guard admittingEvents, client === source, messageWriter === writer else { throw WAClient.WAError.bridgeFailure("The session has ended") }
         let result = try await writer.write([operation])
-        if client === source, messageWriter === writer { publish(result, incoming: []) }
+        if client === source, messageWriter === writer { publish(result) }
         return result
     }
 
@@ -1014,426 +918,50 @@ final class SessionViewModel {
         do {
             let commit = try await writer.write([.message(message)])
             guard messageWriter === writer else { return }
-            _ = chatList?.accepts(message)
-            publish(commit, incoming: [message])
+            publish(commit)
         } catch {
             if client === source { persistenceError = "Sent message \(message.id), but could not save it locally: \(error.localizedDescription)" }
             throw error
         }
     }
 
+    func sender(to chatJID: String, from source: WAClient) throws -> MessageSender {
+        guard admittingEvents, client === source, let chatList, let messageWriter else {
+            throw WAClient.WAError.bridgeFailure("The sending session has ended")
+        }
+        let jid = JIDNormalize.canonical(chatJID, client: source)
+        return MessageSender(session: self, client: source, jid: jid, seconds: chatList.expiration(for: jid),
+                             directory: messageWriter.media.baseDir)
+    }
+
     func sendText(chatJID: String, body: String) async throws -> BridgeSendResult {
         guard let client else { throw WAClient.WAError.bridgeFailure("Not paired") }
-        let result = try await Task.detached { try client.sendText(chatJID, body) }.value
-        let message = UIMessage(id: result.messageID, chatJID: chatJID, senderJID: client.ownJID,
-                                fromMe: true, timestamp: Date(timeIntervalSince1970: Double(result.timestamp)),
-                                body: .text(body))
-        do { try await recordOutgoing(BridgeMessage(outgoing: message, ownJID: client.ownJID), from: client) }
-        catch { throw SentMessageSaveError(messageID: result.messageID, reason: error.localizedDescription) }
-        return result
-    }
-
-    private func applyPresentation(_ event: WAClient.Event) {
-        guard let vm = chatList else { return }
-        let session = self
-        let client = self.client
-        switch event {
-        case .message(let m):
-            session.ingestPushName(jid: m.senderJID, name: m.senderPushName)
-            // Incoming peer message → peer is online right now.
-            // Compensates for whatsmeow not delivering initial
-            // presence state to companion devices.
-            if !m.fromMe, !m.chatJID.hasSuffix("@g.us") {
-                session.markOnline(jid: m.chatJID)
-            }
-        case .reaction(let r):
-            vm.notifyReaction(r)
-            session.currentConversation?.applyReaction(r)
-            if r.senderJID != "me", !r.chatJID.hasSuffix("@g.us") {
-                session.markOnline(jid: r.chatJID)
-            }
-        case .chatPresence(let chat, _, let typing):
-            // Typing in a direct chat is a strong online signal.
-            if let conversation = currentConversation,
-               JIDNormalize.same(chat, conversation.chatJID, client: client) {
-                conversation.setPeerTyping(typing)
-            }
-            if typing, !chat.hasSuffix("@g.us") {
-                session.markOnline(jid: chat)
-            }
-        case .presence(let jid, let online, let lastSeen):
-            session.ingestPresence(jid: jid, online: online, lastSeen: lastSeen)
-        case .connected:
-            // Reconnect (initial or auto/forced) — re-reconcile
-            // appstate-backed UI that may have changed while we
-            // were dark. The offline message queue is redelivered
-            // by the server as normal .message events.
-            vm.reconcilePinsWithStore()
-            vm.reconcileMutedWithStore()
-            vm.reconcileLIDDuplicates()
-            session.loadBlocklist()
-        case .historySync(let syncType, _, _, _, _):
-            // F26: only flip the one-shot backfill gate on chunks
-            // that actually carry conversation messages. Without
-            // this guard, a PUSH_NAME / INITIAL_STATUS_V3 chunk
-            // arriving FIRST locks requestHistoryBackfillIfNeeded
-            // off permanently even though the deep history we
-            // actually wanted never landed. Confirmed via the
-            // F-instr trace 2026-06-09: PUSH_NAME chunk reported
-            // 1000 pushnames + 0 conversations.
-            let contentful: Set<String> = [
-                "INITIAL_BOOTSTRAP", "RECENT", "FULL", "ON_DEMAND",
-            ]
-            if contentful.contains(syncType),
-               !UserDefaults.standard.bool(forKey: "historyBackfillCompleted") {
-                UserDefaults.standard.set(true, forKey: "historyBackfillCompleted")
-            }
-            // F19: initial sync delivers a burst of HistorySync
-            // events; coalesce into one 250 ms-debounced flush so
-            // we don't run listContacts (CGo bridge) + four
-            // reconcile passes per event on the MainActor.
-            if let client { session.scheduleHistorySyncReconcile(client: client, vm: vm) }
-        case .chatPinned(let chatJID, let pinned, let ts):
-            let when = Date(timeIntervalSince1970: TimeInterval(ts))
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            vm.applyIncomingChatPin(chatJID: canonical,
-                                    pinned: pinned, at: when)
-        case .chatMuted(let chatJID, let mutedUntilMs, let ts):
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            let mutedUntil: Date? = mutedUntilMs == 0
-                ? nil
-                : Date(timeIntervalSince1970: TimeInterval(mutedUntilMs) / 1000)
-            let when = Date(timeIntervalSince1970: TimeInterval(ts))
-            vm.applyIncomingMute(chatJID: canonical,
-                                 mutedUntil: mutedUntil,
-                                 at: when)
-        case .groupInfoChanged(let chatJID, let name, let description, let ts):
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            let when = Date(timeIntervalSince1970: TimeInterval(ts))
-            vm.applyIncomingGroupInfo(
-                chatJID: canonical,
-                name:        name.isEmpty        ? nil : name,
-                description: description.isEmpty ? nil : description,
-                at: when)
-        case .groupJoined(let group, _, let ts):
-            vm.mergeJoinedGroup(
-                group,
-                at: Date(timeIntervalSince1970: TimeInterval(ts)))
-            session.ingestGroups([group])
-        case .historyConversation(let chatJID, let name, let ts):
-            vm.applyHistoryConversation(
-                chatJID: JIDNormalize.canonical(chatJID, client: client),
-                name: name,
-                at: Date(timeIntervalSince1970: TimeInterval(ts)))
-        case .fullHistorySyncResponse(let requestID, let responseCode):
-            NSLog("[yawac/catchup] decoded primary response request=%@ code=%@",
-                  requestID, responseCode)
-        case .chatArchived(let chatJID, let archived, _):
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            vm.applyIncomingArchive(chatJID: canonical, archived: archived)
-        case .chatDeleted(let chatJID, _):
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            vm.hideDeletedChat(canonical)
-        case .contactUpdated(let jid, let fullName, _):
-            let canonical = JIDNormalize.canonical(jid, client: client)
-            vm.applyIncomingContact(jid: canonical, fullName: fullName)
-        case .blocklistChanged(let action, let changes):
-            session.applyBlocklistChange(action: action, changes: changes)
-        case .groupParticipantsChanged(let chatJID, let action, _, let jids, let ts):
-            let when = Date(timeIntervalSince1970: TimeInterval(ts))
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            vm.applyGroupParticipantsChange(
-                chatJID: canonical, action: action, jids: jids, at: when)
-        case .joinApprovalModeChanged(let chatJID, let on, _, _):
-            // SessionViewModel already routes this event to refresh /
-            // clear `JoinRequestStore`. Mirror the flag into `Chat`
-            // so the sidebar chip gate flips in lockstep with the
-            // store update.
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            vm.applyIncomingJoinApprovalMode(chatJID: canonical, on: on)
-        case .groupAnnounceChanged(let chatJID, let on, _, _):
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            vm.applyGroupAnnounce(chatJID: canonical, on: on)
-        case .groupLockedChanged(let chatJID, let on, _, _):
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            vm.applyGroupLocked(chatJID: canonical, on: on)
-        case .groupMemberAddModeChanged(let chatJID, let allMembersCanAdd, _, _):
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            vm.applyGroupMemberAddMode(chatJID: canonical,
-                                       allMembersCanAdd: allMembersCanAdd)
-        case .pushNames(let names):
-            // HistorySync PUSH_NAME chunk — key contactNames at
-            // the JID form whatsmeow received (typically `@lid`
-            // for group senders whose LID→PN mapping is missing),
-            // so MessageRow's displayName lookup hits without
-            // needing the local LID map. Complements the chat-
-            // list reconcile path that runs off `.historySync`.
-            for (jid, name) in names {
-                session.ingestPushName(jid: jid, name: name)
-            }
-        case .ephemeralTimerChanged(let chatJID, let seconds, _, _):
-            // Server-side timer change (either side of a 1:1 or a
-            // group admin). Refresh the in-memory Chat row so the
-            // inspector picker and any composer banner reflect it.
-            // 1:1 chats hydrate their timer only on the first
-            // EphemeralSetting event — whatsmeow doesn't expose
-            // a cold-read API for 1:1 ephemeral state.
-            let canonical = JIDNormalize.canonical(chatJID, client: client)
-            vm.applyEphemeralTimer(chatJID: canonical, seconds: seconds)
-        case .receipt(let receipt):
-            if let conversation = currentConversation,
-               JIDNormalize.same(receipt.chatJID, conversation.chatJID, client: client) {
-                conversation.applyReceipt(receipt)
-            }
-        case .pollVote(let chat, let message, let voter, let hashes):
-            if let conversation = currentConversation,
-               JIDNormalize.same(chat, conversation.chatJID, client: client) {
-                conversation.applyPollVote(pollMessageID: message, voterJID: voter, optionHashes: hashes)
-            }
-        case .mediaRetry(let id, let ok, let path, let error):
-            currentConversation?.applyMediaRetry(messageID: id, ok: ok, newDirectPath: path, error: error)
-        default:
-            break
-        }
-    }
-
-    /// Count only committed source rows during an active history run.
-    @MainActor
-    func bumpFullSyncCounts(fresh: Int, dupe: Int) {
-        guard fullSync.inFlight else { return }
-        fullSyncState.fresh += fresh
-        fullSyncState.dupe += dupe
-    }
-
-    @MainActor
-    func startFullHistorySync() {
-        guard fullSyncRun == nil, client != nil || fullHistoryRequest != nil else { return }
-        historyBackfillCompleted = false
-        fullSyncState = FullSyncState(attempted: true)
-        let run = HistoryRun()
-        let source = client
-        fullSyncRun = run
-        armFullSyncTimeout()
-        run.task = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                run.timeout?.cancel()
-                if fullSyncRun === run { fullSyncRun = nil }
-            }
-            do {
-                if let fullHistoryRequest { try await fullHistoryRequest() }
-                else if let source {
-                    do { try await Task.detached { try source.requestFullHistorySync(durationDays: 3650) }.value }
-                    catch { fullSyncState.failure = error.localizedDescription }
-                }
-                try Task.checkCancellation()
-                let result = try await runDeepBackfill(source: source)
-                guard fullSyncRun === run else { return }
-                fullSyncState.completion = result
-            } catch is CancellationError {
-                if fullSyncRun === run { fullSyncState.completion = run.cancellationReason }
-            } catch {
-                if fullSyncRun === run {
-                    fullSyncState.completion = "History request failed"
-                    fullSyncState.failure = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    func cancelFullHistorySync(reason: String = "Cancelled") {
-        guard let run = fullSyncRun else { return }
-        run.cancellationReason = reason
-        run.timeout?.cancel()
-        run.task?.cancel()
-    }
-
-    func waitForFullHistorySync() async { await fullSyncRun?.task?.value }
-
-    private func runDeepBackfill(source: WAClient?) async throws -> String {
-        var stableRounds: [String: Int] = [:]
-        var inactiveChats: Set<String> = []
-        for _ in 1...30 {
-            try Task.checkCancellation()
-            await flushPendingWrites()
-            let before = try await historyAnchors()
-            let active = before.filter { !inactiveChats.contains($0.jid) }
-            if active.isEmpty { return "No stored anchors available" }
-            let count = active.count <= 5 ? 500 : 200
-            for anchor in active {
-                try Task.checkCancellation()
-                if let historyRequest { try await historyRequest(anchor, count) }
-                else if let source {
-                    try await Task.detached {
-                        try source.requestOlderHistory(chatJID: anchor.jid, oldestMsgID: anchor.msgID,
-                            oldestSenderJID: anchor.senderJID, oldestFromMe: anchor.fromMe,
-                            oldestTimestampSec: anchor.tsUnix, count: count)
-                    }.value
-                }
-                try Task.checkCancellation()
-                try await historySleep(.milliseconds(100))
-            }
-            // A flush cannot establish that the phone has finished responding.
-            try await historySleep(.seconds(60))
-            try Task.checkCancellation()
-            await flushPendingWrites()
-            let after = Dictionary((try await historyAnchors()).map { ($0.jid, $0.tsUnix) }, uniquingKeysWith: min)
-            var deeper = 0
-            for anchor in active {
-                if let timestamp = after[anchor.jid], timestamp < anchor.tsUnix {
-                    deeper += 1
-                    stableRounds[anchor.jid] = 0
-                } else {
-                    stableRounds[anchor.jid, default: 0] += 1
-                    if stableRounds[anchor.jid, default: 0] >= 2 { inactiveChats.insert(anchor.jid) }
-                }
-            }
-            if deeper == 0 { return "No older messages observed in the last round" }
-        }
-        return "Reached the 30-round limit"
-    }
-
-    private func historyAnchors() async throws -> [HistoryAnchor] {
-        if let historyAnchorLoader { return try await historyAnchorLoader() }
-        guard let container = modelContext?.container else { return [] }
-        return try await Task.detached(priority: .userInitiated) {
-            let context = ModelContext(container)
-            let chats = try context.fetch(FetchDescriptor<PersistedChat>(
-                sortBy: [SortDescriptor(\.lastTimestamp, order: .reverse)]))
-            return try chats.compactMap { chat in
-                let jid = chat.jid
-                var descriptor = FetchDescriptor<PersistedMessage>(predicate: #Predicate { $0.chatJID == jid },
-                    sortBy: [SortDescriptor(\.timestamp), SortDescriptor(\.id)])
-                descriptor.fetchLimit = 1
-                guard let row = try context.fetch(descriptor).first else { return nil }
-                return HistoryAnchor(jid: jid, msgID: row.id, senderJID: row.senderJID,
-                                     fromMe: row.fromMe, tsUnix: Int64(row.timestamp.timeIntervalSince1970))
-            }
-        }.value
-    }
-
-    private func armFullSyncTimeout() {
-        guard let run = fullSyncRun else { return }
-        run.timeout?.cancel()
-        run.timeout = Task { [weak self] in
-            guard let self else { return }
-            do { try await historyTimeoutSleep() } catch { return }
-            guard !Task.isCancelled, fullSyncRun === run else { return }
-            cancelFullHistorySync(reason: "Timed out waiting for history")
-        }
+        let sent = try await sender(to: chatJID, from: client).text(body)
+        if let error = sent.saveError { throw error }
+        return sent.result
     }
 
     /// Called before replacing the client or disposing its store owner.
     func stopSessionWork() async {
         admittingEvents = false
-        eventTask?.cancel()
-        directoryTask?.cancel()
-        gapSweepTask?.cancel()
-        initialHistoryTask?.cancel()
-        historySyncFlush?.cancel()
-        historySyncFlush = nil
+        currentConversation?.stopConversationWork()
+        currentConversation = nil
+        sidebarRefresh?.cancel()
+        nextRefresh = nil
+        blocklistTask?.cancel()
         pushNameTask?.cancel()
-        cancelFullHistorySync(reason: "Session ended")
-        await waitForFullHistorySync()
+        eventTask?.cancel()
+        client?.bus.finish()
+        let endingRecovery = recovery
+        recovery = nil
+        await endingRecovery?.stop()
+        await eventTask?.value
+        eventTask = nil
+        await sidebarRefresh?.value
         await flushPendingWrites()
+        chatList?.flushDirtyChats()
     }
 
-    /// Request initial account history even when the local store is empty.
-    /// The completion gate is set when a contentful history chunk arrives.
-    @MainActor
-    func requestHistoryBackfillIfNeeded() async {
-        guard !historyBackfillCompleted, let client else { return }
-        do {
-            try await Task.detached { [client] in
-                try client.requestFullHistorySync(durationDays: 3650)
-            }.value
-        } catch {
-            NSLog("[yawac/backfill] history backfill request failed: %@",
-                  String(describing: error))
-        }
-    }
-
-    /// Reconcile one chat when it becomes relevant to the user. The v0.10.56
-    /// reconnect implementation sent one peer request for every stored chat;
-    /// on large accounts that repeatedly woke the primary phone, produced
-    /// false alerts, and drained its battery. WhatsApp Web requests per-chat
-    /// history on demand, so yawac now does the same and deduplicates requests
-    /// for the lifetime of this app session.
-    @MainActor
-    func requestRecentHistoryIfNeeded(for chatJID: String) async {
-        guard historyBackfillCompleted else { return }
-        guard let client else { return }
-        let jid = JIDNormalize.canonical(chatJID, client: client)
-        guard !jid.isEmpty else { return }
-        guard recentHistoryRequestedJIDs.insert(jid).inserted else { return }
-        do {
-            try await Task.detached(priority: .utility) { [client] in
-                try client.requestRecentHistory(chatJID: jid, count: 50)
-            }.value
-            NSLog("[yawac/catchup] requested recent history chat=%@ count=50", jid)
-        } catch {
-            // A transient connection failure should not suppress a later retry.
-            recentHistoryRequestedJIDs.remove(jid)
-            NSLog("[yawac/catchup] recent-history failed chat=%@ error=%@",
-                  jid, String(describing: error))
-        }
-    }
-
-    /// F119: gap sweep. Replies store their quoted target's chat + sender
-    /// + message ID; if that target is absent from the store, the original
-    /// was lost (offline drain drop, decode regression, etc.). Ask the
-    /// primary phone to resend each one via PLACEHOLDER_MESSAGE_RESEND —
-    /// the recovered copy arrives as a normal Message event and persists
-    /// through the usual pipeline. Throttled to once per 24h; targets the
-    /// phone can't serve (deleted-for-everyone) age out of the 30-day
-    /// window. ponytail: no persisted attempted-set — at most one retry
-    /// per target per day is harmless, phone-side requests are cheap.
-    @MainActor
-    func runGapSweepIfNeeded() async {
-        guard historyBackfillCompleted else { return }
-        let now = Date().timeIntervalSince1970
-        let last = UserDefaults.standard.double(forKey: Self.lastGapSweepKey)
-        guard now - last > 24 * 3600 else { return }
-        UserDefaults.standard.set(now, forKey: Self.lastGapSweepKey)
-        // Let the connection's initial message drain settle first.
-        guard let client else { return }
-        do { try await Task.sleep(for: .seconds(45)) } catch { return }
-        guard self.client === client, !Task.isCancelled else { return }
-        guard let storeURL = modelContext?.container.configurations.first?.url else { return }
-        let refs = await Task.detached {
-            SQLiteDedupe.orphanQuotedRefs(at: storeURL, sinceDays: 30)
-        }.value
-        guard !refs.isEmpty else { return }
-        NSLog("[yawac/gap-sweep] orphan quoted targets=%d", refs.count)
-        var requested = 0
-        for r in refs.prefix(15) {
-            guard self.client === client, !Task.isCancelled else { return }
-            let sender = r.targetFromMe ? client.ownJID : r.targetSenderJID
-            guard !sender.isEmpty else { continue }
-            do {
-                try client.requestMessageResend(
-                    chatJID: r.chatJID, senderJID: sender,
-                    msgID: r.targetMessageID)
-                requested += 1
-            } catch {
-                NSLog("[yawac/gap-sweep] request failed %@: %@",
-                      r.targetMessageID, String(describing: error))
-            }
-            do { try await Task.sleep(for: .seconds(4)) } catch { return }
-        }
-        NSLog("[yawac/gap-sweep] requested=%d", requested)
-    }
-    private static let lastGapSweepKey = "yawac.lastGapSweepAt"
-
-    /// Fan-out refresh of pending join-request queues for every group
-    /// where the user is an admin and approval mode is on. Called on
-    /// `.connected` and on `didBecomeActive` (throttled).
-    ///
-    /// The candidate set is derived from the in-memory `chatList.chats`
-    /// — `mergeGroups` populates `joinApprovalMode` + `amAdmin` from
-    /// the server roster, so by the time `.connected` fires after
-    /// `ContentView.task` has run, this set reflects reality.
-    @MainActor
     private func refreshAllAdminApprovalGroups() async {
         guard let chats = chatList?.chats else { return }
         let candidates: [String] = chats.compactMap { chat in

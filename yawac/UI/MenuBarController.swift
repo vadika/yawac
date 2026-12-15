@@ -32,10 +32,18 @@ final class MenuBarController: NSObject {
 
     override private init() { super.init() }
 
-    /// Cache the session for later install/uninstall cycles driven by
-    /// the Settings toggle. Safe to call multiple times.
+    func dismissQuickSend() {
+        popover?.performClose(nil)
+        popover = nil
+    }
+
     func bind(session: SessionViewModel) {
+        guard self.session !== session else { return }
         self.session = session
+        if item != nil {
+            refreshIcon()
+            startObservingUnread()
+        }
     }
 
     /// F73: turn the status item on or off without tearing the cached

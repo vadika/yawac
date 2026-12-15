@@ -89,6 +89,7 @@ enum NotificationService {
     }
 
     static func notify(
+        accountID: String?,
         title: String,
         body: String,
         chatJID: String,
@@ -112,6 +113,8 @@ enum NotificationService {
             title: title, subtitle: subtitle, body: resolvedBody,
             chatJID: chatJID, prefs: prefs
         ) else { return }
+        guard let accountID else { return }
+        content.userInfo["accountID"] = accountID
         // Path A: official user-notification (works only on signed builds)
         let req = UNNotificationRequest(
             identifier: UUID().uuidString,
@@ -164,6 +167,17 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
     /// Set once from AppRoot's `.task` so taps can route to the right chat.
     weak var session: SessionViewModel?
 
+    func reply(chatJID: String, text: String) async throws {
+        guard !text.isEmpty else { return }
+        guard let session else { throw WAClient.WAError.bridgeFailure("Not paired") }
+        _ = try await session.sendText(chatJID: chatJID, body: text)
+    }
+
+    func accepts(accountID: String?) -> Bool {
+        guard let accountID, let session, session.state == .ready else { return false }
+        return session.account?.id == accountID
+    }
+
     /// Show banners even when the app is foregrounded (otherwise macOS
     /// silently drops them).
     nonisolated func userNotificationCenter(
@@ -172,7 +186,10 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler:
             @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .sound])
+        let owner = notification.request.content.userInfo["accountID"] as? String
+        Task { @MainActor in
+            completionHandler(self.accepts(accountID: owner) ? [.banner, .sound] : [])
+        }
     }
 
     nonisolated func userNotificationCenter(
@@ -181,36 +198,35 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let userInfo = response.notification.request.content.userInfo
+        let owner = userInfo["accountID"] as? String
         let chatJID = userInfo["chatJID"] as? String
-        // F64: inline Reply path. Send the text via the bridge without
-        // bringing yawac to the front; surface the outgoing message in
-        // the open conversation if the user happens to have it open.
         if let textResponse = response as? UNTextInputNotificationResponse,
            response.actionIdentifier == "REPLY",
            let jid = chatJID, !jid.isEmpty {
             let text = textResponse.userText
             Task { @MainActor in
-                guard let session = self.session,
-                      let client = session.client,
-                      !text.isEmpty else {
-                    completionHandler()
-                    return
+                defer { completionHandler() }
+                guard self.accepts(accountID: owner) else { return }
+                do {
+                    try await self.reply(chatJID: jid, text: text)
+                } catch {
+                    let content = UNMutableNotificationContent()
+                    if error is SentMessageSaveError {
+                        content.title = "Reply sent"
+                        content.body = "The reply could not be saved on this Mac."
+                    } else {
+                        content.title = "Couldn't send reply"
+                        content.body = "Open the chat to try again."
+                    }
+                    guard let owner, self.accepts(accountID: owner) else { return }
+                    content.userInfo = ["chatJID": jid, "accountID": owner]
+                    try? await center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
                 }
-                let cjid = JIDNormalize.canonical(jid, client: client)
-                // sendText is nonisolated (F51) — run off MainActor so the
-                // notification handler returns quickly. The bridge call
-                // echoes back via the normal .message event stream, which
-                // updates the open conversation + sidebar through the
-                // existing ingest pipeline.
-                _ = try? await Task.detached(priority: .userInitiated) {
-                    try client.sendText(cjid, text)
-                }.value
-                completionHandler()
             }
             return
         }
         Task { @MainActor in
-            if let jid = chatJID, !jid.isEmpty {
+            if self.accepts(accountID: owner), let jid = chatJID, !jid.isEmpty {
                 self.session?.pendingChatSelection = jid
             }
             WindowToggler.bringToFront()

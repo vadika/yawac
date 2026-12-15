@@ -18,7 +18,7 @@ struct ChatInfoView: View {
     /// / FILES sections so they pick up newly-persisted rows.
     var messageRevision: Int = 0
     /// Optional messageID → local file path lookup, sourced from
-    /// `ConversationViewModel.localPaths`. Lets shared-media cells
+    /// `ConversationMedia.localPaths`. Lets shared-media cells
     /// pick up just-downloaded files even when the persisted row
     /// still has a nil mediaPath.
     var mediaPathResolver: ((String) -> String?)? = nil
@@ -269,7 +269,7 @@ struct ChatInfoView: View {
                 NewSubGroupSheet(
                     model: model,
                     parentName: g.name,
-                    contacts: contactsForPicker,
+                    contacts: session.directory.pickerContacts(),
                     onCreated: { newJID in
                         showingNewSubGroupSheet = false
                         // Reload the parent's sub-group directory and
@@ -421,9 +421,7 @@ struct ChatInfoView: View {
     /// Apply a new disappearing-messages timer on `chatJID`. Optimistic:
     /// flips the local `group` shadow before the bridge call so the
     /// picker reflects the change immediately. On failure reverts and
-    /// surfaces the error. The server-side success path emits
-    /// `EphemeralTimerChanged`, which the ContentView event arm routes
-    /// into `Chat.ephemeralExpirationSeconds` for the canonical refresh.
+    /// surfaces the error. A local change may not echo back from the phone.
     private func applyDisappearingTimer(_ seconds: Int32, chatJID: String) {
         guard let client = session.client, !chatJID.isEmpty else { return }
         let priorGroup = group?.ephemeralExpirationSeconds
@@ -437,6 +435,9 @@ struct ChatInfoView: View {
                     try client.setDisappearingTimer(
                         chatJID: chatJID, seconds: seconds)
                 }.value
+                guard session.client === client else { return }
+                session.chatList?.applyEphemeralTimer(chatJID: JIDNormalize.canonical(chatJID, client: client),
+                                                      seconds: seconds, timestamp: Int64(Date().timeIntervalSince1970))
             } catch {
                 if var s = group, let prior = priorGroup {
                     s.ephemeralExpirationSeconds = prior
@@ -641,7 +642,7 @@ struct ChatInfoView: View {
                     }.value
                     NSLog("[yawac/uploadAvatar] ok pictureID=%@", pictureID)
                 }
-                await AvatarCache.shared.invalidate(
+                await session.avatars?.invalidate(
                     jid: JIDNormalize.canonical(chatJID, client: client))
             } catch {
                 NSLog("[yawac/uploadAvatar] failed: %@",
@@ -666,7 +667,7 @@ struct ChatInfoView: View {
                         try client.removeGroupPhoto(chatJID: chatJID)
                     }.value
                 }
-                await AvatarCache.shared.invalidate(
+                await session.avatars?.invalidate(
                     jid: JIDNormalize.canonical(chatJID, client: client))
             } catch {
                 avatarError = error.localizedDescription
@@ -712,7 +713,7 @@ struct ChatInfoView: View {
     private var userBody: some View {
         let items: [MetaItem] = {
             var arr: [MetaItem] = [.init(label: "TYPE", value: "Direct chat")]
-            if let pn = session.contactNames[chatJID] {
+            if let pn = session.directory.names[chatJID] {
                 arr.insert(.init(label: "PUSH NAME", value: pn), at: 0)
             }
             return arr
@@ -1201,7 +1202,7 @@ struct ChatInfoView: View {
            !prModel.requests.isEmpty {
             PendingRequestsSection(
                 model: prModel,
-                displayName: { jid in session.contactNames[jid] ?? jid }
+                displayName: { jid in session.directory.names[jid] ?? jid }
             )
             .id("pending-requests")
         }
@@ -1888,28 +1889,8 @@ struct ChatInfoView: View {
         }
         existing.formUnion(JIDNormalize.allForms(client.ownJID, client: client))
 
-        // Dedup contacts by canonical key, then by display name as a
-        // fallback for entries the LID map hasn't bridged yet. Prefer the
-        // PN-form entry of any pair since PN sends correctly in most groups.
-        var byKey: [String: BridgeContact] = [:]
-        for (jid, name) in session.contactNames {
-            let key = JIDNormalize.canonical(jid, client: client)
-            if existing.contains(key) { continue }
-            if let existingEntry = byKey[key] {
-                if existingEntry.jid.hasSuffix("@lid"),
-                   !key.hasSuffix("@lid") {
-                    byKey[key] = BridgeContact(
-                        jid: key, name: name,
-                        pushName: nil, fullName: nil, businessName: nil)
-                }
-                continue
-            }
-            byKey[key] = BridgeContact(
-                jid: key, name: name,
-                pushName: nil, fullName: nil, businessName: nil)
-        }
         var byName: [String: BridgeContact] = [:]
-        for (_, c) in byKey {
+        for c in session.directory.pickerContacts(excluding: existing) {
             let nameKey = c.name.lowercased()
             if let prior = byName[nameKey] {
                 if prior.jid.hasSuffix("@lid"), !c.jid.hasSuffix("@lid") {
@@ -1995,32 +1976,6 @@ struct ChatInfoView: View {
                 .localizedCaseInsensitiveCompare(session.displayName(for: rhs.jid))
                 == .orderedAscending
         }
-    }
-
-    /// Contact list passed to `NewSubGroupSheet`'s participant picker.
-    /// Mirrors the dedup pattern from `ChatListView.contactsForPicker`:
-    /// walk `session.contactNames`, prefer the PN form over `@lid` when
-    /// both are known, and drop self.
-    private var contactsForPicker: [BridgeContact] {
-        guard let client = session.client else { return [] }
-        let selfKey = JIDNormalize.canonical(client.ownJID, client: client)
-        var byKey: [String: BridgeContact] = [:]
-        for (jid, name) in session.contactNames {
-            let key = JIDNormalize.canonical(jid, client: client)
-            if key == selfKey { continue }
-            if let existing = byKey[key] {
-                if existing.jid.hasSuffix("@lid"), !key.hasSuffix("@lid") {
-                    byKey[key] = BridgeContact(
-                        jid: key, name: name,
-                        pushName: nil, fullName: nil, businessName: nil)
-                }
-                continue
-            }
-            byKey[key] = BridgeContact(
-                jid: key, name: name,
-                pushName: nil, fullName: nil, businessName: nil)
-        }
-        return Array(byKey.values)
     }
 
     private var unlinkDialogTitle: String {
@@ -2123,7 +2078,7 @@ struct ChatInfoView: View {
                     pendingRequestsModel?.requests = rows.map { r in
                         PendingRequestRow(
                             jid: r.jid,
-                            displayName: session.contactNames[r.jid] ?? r.jid,
+                            displayName: session.directory.names[r.jid] ?? r.jid,
                             requestedAt: r.requestedAt
                         )
                     }

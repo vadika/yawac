@@ -58,9 +58,9 @@ final class MediaAlbumTests: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
-    private func makeVM() throws -> (ConversationViewModel, RecordingClient) {
+    private func makeVM() async throws -> (ConversationViewModel, RecordingClient) {
         let client = try RecordingClient(dbPath: directory.appendingPathComponent("state.db").path)
-        return (ConversationViewModel(chatJID: "1@s.whatsapp.net", client: client), client)
+        return (try await sendingConversation(client: client), client)
     }
 
     private func attachment(_ name: String, kind: String = "image", viewOnce: Bool = false) throws -> PendingAttachment {
@@ -70,16 +70,16 @@ final class MediaAlbumTests: XCTestCase {
     }
 
     private func removeCachedFiles(_ vm: ConversationViewModel) {
-        for path in vm.localPaths.values { try? FileManager.default.removeItem(atPath: path) }
+        for path in vm.media.localPaths.values { try? FileManager.default.removeItem(atPath: path) }
     }
 
     func testMultipleMediaSendAsOneAlbumWithOneCaption() async throws {
-        let (vm, client) = try makeVM()
+        let (vm, client) = try await makeVM()
         defer { removeCachedFiles(vm) }
         let files = try [attachment("first.png"), attachment("second.mp4", kind: "video"), attachment("third.png")]
         vm.pendingAttachments = files
         vm.draft = "  Our trip  "
-        vm.ephemeralExpirationSeconds = 86400
+        vm.chatList?.applyEphemeralTimer(chatJID: vm.chatJID, seconds: 86400)
         await vm.sendPendingAttachments()
 
         XCTAssertEqual(client.capture.recorded.count, 1)
@@ -102,7 +102,7 @@ final class MediaAlbumTests: XCTestCase {
     }
 
     func testSinglePhotoAndViewOnceKeepTheirExistingSendPath() async throws {
-        let (vm, client) = try makeVM()
+        let (vm, client) = try await makeVM()
         defer { removeCachedFiles(vm) }
         vm.pendingAttachments = try [attachment("first.png"), attachment("private.png", viewOnce: true)]
         vm.draft = "Caption"
@@ -114,7 +114,7 @@ final class MediaAlbumTests: XCTestCase {
     }
 
     func testFailedAlbumRestoresFilesCaptionAndOtherStagedItems() async throws {
-        let (vm, client) = try makeVM()
+        let (vm, client) = try await makeVM()
         let files = try [attachment("first.png"), attachment("second.png")]
         vm.pendingAttachments = files
         vm.draft = "Caption"
@@ -131,7 +131,7 @@ final class MediaAlbumTests: XCTestCase {
     }
 
     func testPartialFailureRestoresOnlyUnsentFilesWithoutRepeatingCaption() async throws {
-        let (vm, client) = try makeVM()
+        let (vm, client) = try await makeVM()
         defer { removeCachedFiles(vm) }
         let files = try [attachment("first.png"), attachment("second.png"), attachment("third.png")]
         vm.pendingAttachments = files

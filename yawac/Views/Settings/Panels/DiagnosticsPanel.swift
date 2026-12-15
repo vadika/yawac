@@ -68,7 +68,7 @@ struct DiagnosticsPanel: View {
             "chunks_landed": session.fullSync.chunks,
             "fresh_messages": session.fullSync.fresh,
             "dupe_messages": session.fullSync.dupe,
-            "history_backfill_completed": UserDefaults.standard.bool(forKey: "historyBackfillCompleted"),
+            "history_backfill_completed": session.historyBackfillCompleted,
             "connection": connectionLabel(session.connection),
             "syncing_banner": session.syncing,
         ]
@@ -118,7 +118,7 @@ struct DiagnosticsPanel: View {
                 kvRow("Fresh / dupe messages",
                       "\(session.fullSync.fresh) fresh / \(session.fullSync.dupe) dupe")
                 kvRow("History backfill completed",
-                      UserDefaults.standard.bool(forKey: "historyBackfillCompleted") ? "yes" : "no")
+                      session.historyBackfillCompleted ? "yes" : "no")
                 kvRow("Connection", connectionLabel(session.connection))
                 kvRow("Syncing banner", session.syncing ? "yes" : "no")
             }
@@ -164,7 +164,7 @@ struct DiagnosticsPanel: View {
         probeInput.isEmpty ? "—" : session.displayName(for: probeInput)
     }
     private var probeIsSaved: String {
-        probeInput.isEmpty ? "—" : (session.isSavedContact(probeInput) ? "yes" : "no")
+        probeInput.isEmpty ? "—" : (session.directory.isSavedContact(probeInput) ? "yes" : "no")
     }
 
     // MARK: - SQLite indices

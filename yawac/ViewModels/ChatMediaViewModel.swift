@@ -52,7 +52,7 @@ final class ChatMediaViewModel {
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
     @ObservationIgnored private var reloadRevision = 0
     /// Optional external override that maps messageID → on-disk path.
-    /// Plumbed from `ConversationViewModel.localPaths` so the info
+    /// Plumbed from `ConversationMedia.localPaths` so the info
     /// pane can resolve media paths that landed via the in-flight
     /// MediaCache download (and thus aren't backfilled into
     /// PersistedMessage.mediaPath yet).
@@ -78,9 +78,8 @@ final class ChatMediaViewModel {
     /// media cache. Used to repair MediaItem.path when the persisted
     /// row's mediaPath is nil (e.g. inbound media downloaded after the
     /// row was first saved, where the path wasn't backfilled).
-    nonisolated private static func diskMediaPaths() -> [String: String] {
-        guard let baseDir = try? AppPaths.mediaCacheURL(),
-              let entries = try? FileManager.default.contentsOfDirectory(
+    nonisolated private static func diskMediaPaths(in baseDir: URL) -> [String: String] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
                 atPath: baseDir.path)
         else { return [:] }
         var map: [String: String] = [:]
@@ -120,7 +119,7 @@ final class ChatMediaViewModel {
     ) -> QuerySnapshot {
         let context = ModelContext(container)
         let mediaKinds: Set<String> = ["image", "video", "sticker"]
-        let diskPaths = diskMediaPaths()
+        let diskPaths = diskMediaPaths(in: AppPaths.mediaCacheURL(for: container.configurations.first!.url))
 
         // Inline grid: top 24 most-recent rows (enough for "6 visible
         // + small buffer for next-tick refresh"). The full sheet view

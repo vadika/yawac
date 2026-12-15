@@ -141,3 +141,25 @@ func TestLocationJSONKeepsEmptyRequiredStrings(t *testing.T) {
 		t.Fatal("location JSON omitted required address")
 	}
 }
+
+func TestHistoryTimerSettingClearsExpiration(t *testing.T) {
+	c := &Client{}
+	sink := newRecSink()
+	c.SetEventSink(sink)
+	jid := "123@s.whatsapp.net"
+	c.dispatchWebMessage(jid, &waWeb.WebMessageInfo{
+		Key:              &waCommon.MessageKey{ID: proto.String("off")},
+		MessageTimestamp: proto.Uint64(1234),
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type:                waE2E.ProtocolMessage_EPHEMERAL_SETTING.Enum(),
+			EphemeralExpiration: proto.Uint32(0),
+		}},
+	})
+	var timer JEphemeralTimerChanged
+	if err := json.Unmarshal([]byte(sink.wait(t, "EphemeralTimerChanged", time.Second).payload), &timer); err != nil {
+		t.Fatal(err)
+	}
+	if timer.ChatJID != jid || timer.Seconds != 0 || timer.Timestamp != 1234 {
+		t.Fatalf("unexpected timer: %+v", timer)
+	}
+}

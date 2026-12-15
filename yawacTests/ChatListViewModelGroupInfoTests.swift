@@ -89,39 +89,36 @@ final class ChatListViewModelGroupInfoTests: XCTestCase {
     }
 
     func testPendingRequestsChipGatedByAmAdmin() {
-        let vm = makeVM()
-        let session = SessionViewModel()
-        vm.session = session
+        let requests = JoinRequestStore()
+        let vm = ChatListViewModel(client: nil, bootstrap: false, joinRequests: requests)
         var c = chat("g@g.us")
         c.amAdmin = false
         vm.chats = [c]
-        session.joinRequestStore.set(chatJID: "g@g.us", count: 3)
+        requests.set(chatJID: "g@g.us", count: 3)
         // Non-admin: no chip even with a non-zero count.
         XCTAssertNil(vm.pendingRequestsChip(for: vm.chats[0]))
     }
 
     func testPendingRequestsChipShownForAdminWithPending() {
-        let vm = makeVM()
-        let session = SessionViewModel()
-        vm.session = session
+        let requests = JoinRequestStore()
+        let vm = ChatListViewModel(client: nil, bootstrap: false, joinRequests: requests)
         var c = chat("g@g.us")
         c.amAdmin = true
         vm.chats = [c]
-        session.joinRequestStore.set(chatJID: "g@g.us", count: 2)
+        requests.set(chatJID: "g@g.us", count: 2)
         XCTAssertEqual(vm.pendingRequestsChip(for: vm.chats[0]), 2)
     }
 
     func testPendingRequestsChipHiddenWhenAdminButZeroPending() {
-        let vm = makeVM()
-        let session = SessionViewModel()
-        vm.session = session
+        let requests = JoinRequestStore()
+        let vm = ChatListViewModel(client: nil, bootstrap: false, joinRequests: requests)
         var c = chat("g@g.us")
         c.amAdmin = true
         vm.chats = [c]
         // No entry in the store at all → nil.
         XCTAssertNil(vm.pendingRequestsChip(for: vm.chats[0]))
         // Explicit zero → still nil.
-        session.joinRequestStore.set(chatJID: "g@g.us", count: 0)
+        requests.set(chatJID: "g@g.us", count: 0)
         XCTAssertNil(vm.pendingRequestsChip(for: vm.chats[0]))
     }
 }

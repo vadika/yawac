@@ -29,11 +29,8 @@ struct Chat: Identifiable, Hashable {
     /// admin) of this group. Populated by `mergeGroups` against the
     /// `BridgeGroupModel.participants` roster. Not persisted.
     var amAdmin: Bool = false
-    /// Runtime-only: disappearing-messages timer in seconds (0 = off).
-    /// Hydrated from `BridgeGroupModel` on `mergeGroups` and updated by
-    /// live `ephemeralTimerChanged` / 1:1 `EphemeralSetting` events.
-    /// Not persisted — a fresh ListGroups on connect repopulates it.
     var ephemeralExpirationSeconds: Int32 = 0
+    var ephemeralUpdatedAt: Int64 = 0
     /// Runtime-only: "Only admins can send messages" flag. Mirrors
     /// `BridgeGroupModel.isAnnounce`. Populated by `mergeGroups` and
     /// live admin events. Not persisted — a fresh ListGroups on connect

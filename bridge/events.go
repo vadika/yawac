@@ -13,21 +13,19 @@ import (
 // SetEventSink installs the Swift-side callback target.
 // Replaces any prior sink.
 func (c *Client) SetEventSink(s EventSink) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.eventMu.Lock()
+	defer c.eventMu.Unlock()
 	c.sink = s
 }
 
-// dispatch is the single point where Go events fan out to the Swift sink.
-// Always async to keep the whatsmeow event goroutine non-blocking.
+// The sink admits one event at a time and may wait for queue space.
+// Running inline preserves dispatch order without spawning per-event workers.
 func (c *Client) dispatch(kind, payload string) {
-	c.mu.Lock()
-	sink := c.sink
-	c.mu.Unlock()
-	if sink == nil {
-		return
+	c.eventMu.Lock()
+	defer c.eventMu.Unlock()
+	if c.sink != nil {
+		c.sink.OnEvent(kind, payload)
 	}
-	go sink.OnEvent(kind, payload)
 }
 
 // handleWAEvent is registered with whatsmeow.Client.AddEventHandler.

@@ -23,7 +23,13 @@ struct ChatListView: View {
     @State private var folderPendingDelete: PersistedFolder?
     @State private var newFolderInsertIndex: Int = 0
     @State private var renameDraft: String = ""
-    @AppStorage("yawac.selectedFolderID") private var selectedFolderIDRaw: String = ""
+    @AppStorage private var selectedFolderIDRaw: String
+
+    init(selection: Binding<Chat.ID?>, folderKey: String) {
+        _selection = selection
+        _selectedFolderIDRaw = AppStorage(wrappedValue: "", folderKey)
+    }
+
     @AppStorage("yawac.kindScope") private var kindScopeRaw: String = KindScope.all.rawValue
     @Environment(\.modelContext) private var modelContext
 
@@ -310,8 +316,9 @@ struct ChatListView: View {
                     .help("New group or community")
                 }
 
-            IndexingChip()
-                .padding(.bottom, 2)
+            if let index = search.messageIndex {
+                IndexingChip(index: index).padding(.bottom, 2)
+            }
 
             // ─── Real search field. ⌘K focuses; empty query restores full list.
             HStack(spacing: 8) {
@@ -489,7 +496,7 @@ struct ChatListView: View {
                     model: NewGroupSheetModel(createGroup: { name, jids in
                         try client.createGroup(name: name, participantJIDs: jids)
                     }),
-                    contacts: contactsForPicker,
+                    contacts: session.directory.pickerContacts(),
                     onCreated: { newJID in
                         mergeNewlyCreatedChat(jid: newJID, client: client)
                     }
@@ -631,7 +638,7 @@ struct ChatListView: View {
                 vm.archiveChat(chat, archived: chat.archivedAt == nil)
             }
             if !chat.isGroup && !chat.isCommunityParent {
-                Button(session.isSavedContact(chat.jid) ? "Edit name…" : "Add to contacts…") {
+                Button(session.directory.isSavedContact(chat.jid) ? "Edit name…" : "Add to contacts…") {
                     contactEditing = chat
                 }
                 if session.isBlocked(chat.jid) {
@@ -771,32 +778,6 @@ struct ChatListView: View {
         // ZTIMESTAMP is Apple-epoch seconds.
         let d = Date(timeIntervalSinceReferenceDate: TimeInterval(ts))
         return Self.hitDateFmt.string(from: d)
-    }
-
-    /// Contact list passed to the participant picker in `NewGroupSheet`.
-    /// Mirrors the dedup pattern used by `ChatInfoView` when populating
-    /// add-participants: walk `session.contactNames`, prefer the PN form
-    /// over `@lid` when both are known, and drop self.
-    private var contactsForPicker: [BridgeContact] {
-        guard let client = vm.clientRef else { return [] }
-        let selfKey = JIDNormalize.canonical(client.ownJID, client: client)
-        var byKey: [String: BridgeContact] = [:]
-        for (jid, name) in session.contactNames {
-            let key = JIDNormalize.canonical(jid, client: client)
-            if key == selfKey { continue }
-            if let existing = byKey[key] {
-                if existing.jid.hasSuffix("@lid"), !key.hasSuffix("@lid") {
-                    byKey[key] = BridgeContact(
-                        jid: key, name: name,
-                        pushName: nil, fullName: nil, businessName: nil)
-                }
-                continue
-            }
-            byKey[key] = BridgeContact(
-                jid: key, name: name,
-                pushName: nil, fullName: nil, businessName: nil)
-        }
-        return Array(byKey.values)
     }
 
     /// Newly-created groups don't arrive via an inbound event yet

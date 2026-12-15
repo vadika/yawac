@@ -80,3 +80,49 @@ func TestDispatchConnectedEvent(t *testing.T) {
 		t.Fatalf("payload = %q", e.payload)
 	}
 }
+
+type blockingEventSink struct {
+	entered chan string
+	release chan struct{}
+}
+
+func (s *blockingEventSink) OnEvent(kind, payload string) {
+	s.entered <- payload
+	<-s.release
+}
+
+func TestDispatchSerializesAndBackpressuresProducers(t *testing.T) {
+	sink := &blockingEventSink{make(chan string, 2), make(chan struct{})}
+	defer close(sink.release)
+	c := &Client{}
+	c.SetEventSink(sink)
+	done := make(chan struct{})
+	go func() {
+		c.dispatch("Message", "first")
+		c.dispatch("Message", "second")
+		close(done)
+	}()
+	for _, want := range []string{"first", "second"} {
+		select {
+		case got := <-sink.entered:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("event did not reach sink")
+		}
+		select {
+		case <-done:
+			t.Fatal("producer returned while sink was blocked")
+		case <-sink.entered:
+			t.Fatal("concurrent callbacks reached the sink")
+		case <-time.After(10 * time.Millisecond):
+		}
+		sink.release <- struct{}{}
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("producer did not resume")
+	}
+}

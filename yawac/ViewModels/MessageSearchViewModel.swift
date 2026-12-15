@@ -24,7 +24,7 @@ final class MessageSearchViewModel {
     private let debounceMs: Int
     private var debounceTask: Task<Void, Never>?
 
-    init(index: MessageIndex = .shared, debounceMs: Int = 120) {
+    init(index: MessageIndex, debounceMs: Int = 120) {
         self.index = index
         self.debounceMs = debounceMs
     }

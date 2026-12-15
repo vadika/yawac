@@ -103,7 +103,7 @@ struct BlockedPanel: View {
     }
 
     private func resolve(jid: String) -> ResolvedEntry {
-        let saved = session.isSavedContact(jid)
+        let saved = session.directory.isSavedContact(jid)
         let name = session.displayName(for: jid)
         let user = userPart(of: jid)
         let isPhoneJID = jid.hasSuffix("@s.whatsapp.net")

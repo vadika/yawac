@@ -403,12 +403,16 @@ func (c *Client) dispatchWebMessage(chatJID string, wm *waWeb.WebMessageInfo) {
 		}
 		return
 	}
-	// Hydrate the 1:1 disappearing-messages timer opportunistically from
-	// the historical message's ContextInfo.Expiration. Same rationale as
-	// dispatchMessage: whatsmeow populates this on every regular message
-	// in a disappearing chat, and history sync is often the first time
-	// yawac sees the chat.
-	if exp := extractContextInfoExpiration(msg); exp > 0 {
+	// Explicit settings include zero (off). A normal message only carries a
+	// useful expiration hint when its ContextInfo has a positive duration.
+	pm := msg.GetProtocolMessage()
+	setting := pm != nil && pm.GetType() == waE2E.ProtocolMessage_EPHEMERAL_SETTING
+	exp := extractContextInfoExpiration(msg)
+	if setting {
+		exp = pm.GetEphemeralExpiration()
+		c.dispatchEphemeralSystemRow(chatJID, senderJID, int32(exp), int64(wm.GetMessageTimestamp()))
+	}
+	if setting || exp > 0 {
 		b, _ := json.Marshal(JEphemeralTimerChanged{
 			ChatJID:   chatJID,
 			Seconds:   int32(exp),
@@ -417,18 +421,6 @@ func (c *Client) dispatchWebMessage(chatJID string, wm *waWeb.WebMessageInfo) {
 		c.dispatch("EphemeralTimerChanged", string(b))
 	}
 	kind, loc, locSeq, contact, isViewOnce := classifyMessage(msg)
-	// F35: surface historical EPHEMERAL_SETTING toggles as inline
-	// system rows (same as the live dispatchMessage path does for
-	// newly-arrived ones). The carrier itself still gets dropped
-	// below by the protocol-skip — this just adds the human-visible
-	// shadow row.
-	if pm := msg.GetProtocolMessage(); pm != nil &&
-		pm.GetType() == waE2E.ProtocolMessage_EPHEMERAL_SETTING {
-		c.dispatchEphemeralSystemRow(
-			chatJID, senderJID,
-			int32(pm.GetEphemeralExpiration()),
-			int64(wm.GetMessageTimestamp()))
-	}
 	if kind == "protocol" || kind == "system" {
 		return // skip noise
 	}

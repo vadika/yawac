@@ -37,7 +37,7 @@ class WAClient: PhoneValidating, LIDResolving {
         case message(BridgeMessage)
         case receipt(BridgeReceipt)
         case reaction(BridgeReaction)
-        case pollVote(chatJID: String, pollMessageID: String, voterJID: String, optionHashes: [String])
+        case pollVote(chatJID: String, pollMessageID: String, voterJID: String, optionHashes: [String], timestamp: Int64)
         case presence(jid: String, online: Bool, lastSeen: Int64)
         case chatPresence(chat: String, sender: String, typing: Bool)
         case historySync(syncType: String,
@@ -86,7 +86,7 @@ class WAClient: PhoneValidating, LIDResolving {
         case blocklistChanged(action: String, changes: [(jid: String, action: String)])
         /// PUSH_NAME chunk from HistorySync. Each entry's JID is the
         /// exact form whatsmeow received (often `@lid`), so the Swift
-        /// side can key `contactNames` at that form directly without
+        /// side can key directory entries at that form directly without
         /// depending on the local LID→PN map.
         case pushNames(names: [(jid: String, name: String)])
         case unknown(kind: String, payload: String)
@@ -101,7 +101,7 @@ class WAClient: PhoneValidating, LIDResolving {
     // downloads, profile picture fetches) can run off MainActor without
     // pinning the UI.
     nonisolated(unsafe) private let go: BridgeClient
-    private let bus = WAEventBus()
+    nonisolated let bus = WAEventBus()
 
     // F65: per-method invocation counters for the Diagnostics panel.
     // Used to track which bridge methods fire too often (suspected
@@ -153,30 +153,17 @@ class WAClient: PhoneValidating, LIDResolving {
         callCountsLock.unlock()
     }
 
-    // One raw stream, consumed by SessionViewModel for the client lifetime.
-    nonisolated private let events: AsyncStream<Event>
-    nonisolated private let eventContinuation: AsyncStream<Event>.Continuation
-    nonisolated(unsafe) private var pump: Task<Void, Never>?
-
     init(dbPath: String) throws {
         var err: NSError?
         guard let client = BridgeNewClient(dbPath, &err) else {
             throw err ?? NSError(domain: "yawac", code: -1)
         }
         self.go = client
-        (events, eventContinuation) = AsyncStream<Event>.makeStream()
         client.setEventSink(bus)
-        startPump()
     }
 
-    nonisolated func eventStream() -> AsyncStream<Event> { events }
-
     deinit {
-        // Cannot touch @MainActor-isolated state from deinit. Close the Go
-        // client directly; the pump task will end when the event stream
-        // closes (or when the process exits).
-        pump?.cancel()
-        eventContinuation.finish()
+        bus.finish()
         go.close()
     }
 
@@ -191,6 +178,8 @@ class WAClient: PhoneValidating, LIDResolving {
         bump("connect")
         try go.connect()
     }
+    nonisolated func close() { go.close() }
+
     nonisolated func logout() throws {
         bump("logout")
         try go.logout()
@@ -226,7 +215,7 @@ class WAClient: PhoneValidating, LIDResolving {
     // a detached task so the UI runloop keeps painting.
     nonisolated func sendText(_ chatJID: String, _ body: String,
                               mentionedJIDs: [String] = [],
-                              ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                              ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("sendText")
         var err: NSError?
         let json = go.sendText(chatJID, body: body,
@@ -238,7 +227,7 @@ class WAClient: PhoneValidating, LIDResolving {
     }
 
     nonisolated func sendAlbum(_ chatJID: String, files: [BridgeAlbumFile], caption: String,
-                               ephemeralSeconds: Int32 = 0) throws -> BridgeAlbumSendResult {
+                               ephemeralSeconds: Int32) throws -> BridgeAlbumSendResult {
         bump("sendAlbum")
         let filesJSON = String(decoding: try JSONEncoder().encode(files), as: UTF8.self)
         var err: NSError?
@@ -249,7 +238,7 @@ class WAClient: PhoneValidating, LIDResolving {
     }
 
     nonisolated func sendImage(_ chatJID: String, path: String, caption: String,
-                   ephemeralSeconds: Int32 = 0,
+                   ephemeralSeconds: Int32,
                    viewOnce: Bool = false) throws -> BridgeSendResult {
         bump("sendImage")
         var err: NSError?
@@ -262,7 +251,7 @@ class WAClient: PhoneValidating, LIDResolving {
     }
 
     nonisolated func sendVideo(_ chatJID: String, path: String, caption: String,
-                   ephemeralSeconds: Int32 = 0,
+                   ephemeralSeconds: Int32,
                    viewOnce: Bool = false) throws -> BridgeSendResult {
         bump("sendVideo")
         var err: NSError?
@@ -275,7 +264,7 @@ class WAClient: PhoneValidating, LIDResolving {
     }
 
     nonisolated func sendAudio(_ chatJID: String, path: String,
-                   ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                   ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("sendAudio")
         var err: NSError?
         let json = go.sendAudio(chatJID, filePath: path,
@@ -289,7 +278,7 @@ class WAClient: PhoneValidating, LIDResolving {
                        path: String,
                        duration: Int32,
                        waveform: Data,
-                       ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                       ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("sendVoiceNote")
         var err: NSError?
         let json = go.sendVoiceNote(chatJID,
@@ -303,7 +292,7 @@ class WAClient: PhoneValidating, LIDResolving {
     }
 
     nonisolated func sendDocument(_ chatJID: String, path: String, caption: String,
-                      ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                      ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("sendDocument")
         var err: NSError?
         let json = go.sendDocument(chatJID, filePath: path, caption: caption,
@@ -318,7 +307,7 @@ class WAClient: PhoneValidating, LIDResolving {
                                   longitude: Double,
                                   name: String,
                                   address: String,
-                                  ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                                  ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("sendLocation")
         var err: NSError?
         let json = go.sendLocation(chatJID,
@@ -335,7 +324,7 @@ class WAClient: PhoneValidating, LIDResolving {
     nonisolated func sendContact(chatJID: String,
                                  vcard: String,
                                  displayName: String,
-                                 ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                                 ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("sendContact")
         var err: NSError?
         let json = go.sendContact(chatJID,
@@ -354,7 +343,7 @@ class WAClient: PhoneValidating, LIDResolving {
     nonisolated func sendContacts(chatJID: String,
                                   displayName: String,
                                   vcards: [String],
-                                  ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                                  ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("sendContacts")
         let vcardsJSON = Self.jsonArrayString(vcards)
         var err: NSError?
@@ -377,7 +366,7 @@ class WAClient: PhoneValidating, LIDResolving {
                                   targetSenderJID: String,
                                   targetFromMe: Bool,
                                   emoji: String,
-                                  ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                                  ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("sendReaction")
         var err: NSError?
         let json = go.sendReaction(
@@ -397,7 +386,7 @@ class WAClient: PhoneValidating, LIDResolving {
                                    quotedFromMe: Bool, quotedKind: String,
                                    quotedSnippet: String,
                                    mentionedJIDs: [String] = [],
-                                   ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                                   ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("sendTextReply")
         var err: NSError?
         let json = go.sendTextReply(
@@ -413,7 +402,7 @@ class WAClient: PhoneValidating, LIDResolving {
     }
 
     nonisolated func forwardText(_ chatJID: String, text: String,
-                                 ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                                 ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("forwardText")
         var err: NSError?
         let json = go.forwardText(chatJID, text: text,
@@ -425,7 +414,7 @@ class WAClient: PhoneValidating, LIDResolving {
 
     nonisolated func forwardMedia(_ chatJID: String, refJSON: String,
                                   caption: String, fileName: String,
-                                  ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                                  ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("forwardMedia")
         var err: NSError?
         let json = go.forwardMedia(chatJID, refJSON: refJSON,
@@ -438,7 +427,7 @@ class WAClient: PhoneValidating, LIDResolving {
 
     nonisolated func editText(_ chatJID: String, _ msgID: String, _ newBody: String,
                               mentionedJIDs: [String] = [],
-                              ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                              ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("editText")
         var err: NSError?
         let json = go.editText(chatJID, msgID: msgID, newBody: newBody,
@@ -611,7 +600,7 @@ class WAClient: PhoneValidating, LIDResolving {
                           question: String,
                           options: [String],
                           selectableCount: Int,
-                          ephemeralSeconds: Int32 = 0) throws -> BridgeSendPollResult {
+                          ephemeralSeconds: Int32) throws -> BridgeSendPollResult {
         bump("sendPollCreation")
         let optsJSON = Self.jsonArrayString(options)
         var err: NSError?
@@ -632,7 +621,7 @@ class WAClient: PhoneValidating, LIDResolving {
                                   pollFromMe: Bool,
                                   optionHashes: [String],
                                   pollOptions: [BridgePollOption],
-                                  ephemeralSeconds: Int32 = 0) throws -> BridgeSendResult {
+                                  ephemeralSeconds: Int32) throws -> BridgeSendResult {
         bump("sendPollVote")
         let hashesJSON = Self.jsonArrayString(optionHashes)
         let optionsJSON = Self.jsonArrayString(pollOptions)
@@ -807,9 +796,6 @@ class WAClient: PhoneValidating, LIDResolving {
         return result
     }
 
-    // Nonisolated to match listContacts — scheduleHistorySyncReconcile
-    // runs the CGo round-trip + JSON decode off MainActor during the
-    // burst of HistorySync events at initial sync.
     nonisolated func listGroups() throws -> [BridgeGroupModel] {
         bump("listGroups")
         var err: NSError?
@@ -848,9 +834,6 @@ class WAClient: PhoneValidating, LIDResolving {
         return result
     }
 
-    // Nonisolated so `SessionViewModel.scheduleHistorySyncReconcile`
-    // (F19) can run the CGo round-trip + array marshal off MainActor
-    // during the burst of HistorySync events at initial sync.
     nonisolated func listContacts() throws -> [BridgeContact] {
         bump("listContacts")
         var err: NSError?
@@ -1036,36 +1019,27 @@ class WAClient: PhoneValidating, LIDResolving {
         go.isConnected()
     }
 
-    nonisolated private func startPump() {
-        let stream = bus.stream
-        // Detached, off main actor. Each Go event decodes here and yields
-        // to subscriber continuations on a background thread. Subscribers
-        // hop to whatever actor they need inside their own `for await`.
-        // Eliminates per-event main-thread wakes that the original pump
-        // (Task { @MainActor }) generated during history-sync / message
-        // bursts (kernel flagged yawac at ~792 wakes/sec).
-        pump = Task.detached(priority: .userInitiated) { [weak self] in
-            var perKindCount: [String: Int] = [:]
-            var windowStart = CFAbsoluteTimeGetCurrent()
-            for await tuple in stream {
-                guard let self else { return }
+    nonisolated static func consume(_ bus: WAEventBus, deliver: @Sendable ([Event]) async -> Void) async {
+        var perKindCount: [String: Int] = [:]
+        var windowStart = CFAbsoluteTimeGetCurrent()
+        for await _ in bus.ready {
+            guard !Task.isCancelled else { break }
+            let events = bus.takeBatch().map { tuple in
                 perKindCount[tuple.kind, default: 0] += 1
-                let now = CFAbsoluteTimeGetCurrent()
-                if now - windowStart >= 5.0 {
-                    let total = perKindCount.values.reduce(0, +)
-                    let perSec = Double(total) / (now - windowStart)
-                    let breakdown = perKindCount
-                        .sorted { $0.value > $1.value }
-                        .map { "\($0.key)=\($0.value)" }
-                        .joined(separator: " ")
-                    evtPerfLog.log("eventPump total=\(total, privacy: .public) rate=\(perSec, format: .fixed(precision: 1), privacy: .public)/s [\(breakdown, privacy: .public)]")
-                    perKindCount.removeAll(keepingCapacity: true)
-                    windowStart = now
-                }
-                let evt = WAClient.decode(kind: tuple.kind, payload: tuple.payload)
-                self.eventContinuation.yield(evt)
+                return decode(kind: tuple.kind, payload: tuple.payload)
             }
-            self?.eventContinuation.finish()
+            await deliver(events)
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - windowStart >= 5 {
+                let total = perKindCount.values.reduce(0, +)
+                let perSec = Double(total) / (now - windowStart)
+                let breakdown = perKindCount.sorted { $0.value > $1.value }
+                    .map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+                let metrics = bus.metrics
+                evtPerfLog.log("eventPump total=\(total, privacy: .public) rate=\(perSec, format: .fixed(precision: 1), privacy: .public)/s peak=\(metrics.peak) waits=\(metrics.waits) [\(breakdown, privacy: .public)]")
+                perKindCount.removeAll(keepingCapacity: true)
+                windowStart = now
+            }
         }
     }
 
@@ -1191,7 +1165,7 @@ class WAClient: PhoneValidating, LIDResolving {
                 return .pollVote(chatJID: pv.chatJID,
                                  pollMessageID: pv.pollMessageID,
                                  voterJID: pv.voterJID,
-                                 optionHashes: pv.optionHashes)
+                                 optionHashes: pv.optionHashes, timestamp: pv.timestamp)
             }
         case "Presence":
             struct P: Codable {

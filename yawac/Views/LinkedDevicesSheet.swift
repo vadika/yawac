@@ -82,7 +82,7 @@ struct LinkedDevicesSheet: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("You'll need to scan a QR code from your phone to pair again. Local message history is preserved.")
+            Text("You'll need to scan a QR code from your phone to pair again. Local history stays on this Mac and reopens only for the same account.")
         }
     }
 

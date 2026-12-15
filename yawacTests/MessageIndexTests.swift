@@ -60,6 +60,20 @@ final class MessageIndexTests: XCTestCase {
         XCTAssertEqual(g2.count, 1)
     }
 
+    func testBulkReplacementAndRemovalPreserveUnrelatedSearchRows() throws {
+        let index = makeIndex()
+        try index.apply(upserts: (0..<10000).map { field("m\($0)", "original") })
+        let replacements = (0..<256).map { field("m\($0)", "updated") }
+        let removed = (256..<1256).map { "m\($0)" }
+        let elapsed = try ContinuousClock().measure {
+            try index.apply(upserts: replacements, removing: removed)
+        }
+        XCTAssertEqual(index.countAll(), 9000)
+        XCTAssertEqual(index.searchGlobal(query: "updated", limit: 300).count, 256)
+        XCTAssertEqual(index.searchGlobal(query: "original", limit: 10000).count, 8744)
+        print("search benchmark: replace 256 and remove 1000 of 10000 rows \(elapsed)")
+    }
+
     func testDeleteByID() {
         let idx = makeIndex()
         idx.upsert(field("m1", "Finland"))

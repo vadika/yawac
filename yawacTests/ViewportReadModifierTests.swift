@@ -35,10 +35,13 @@ final class ViewportReadModifierTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let client = try Client(dbPath: directory.appendingPathComponent("bridge.sqlite").path)
-        let vm = ConversationViewModel(chatJID: "123@s.whatsapp.net", client: client)
+        let session = SessionViewModel()
+        session.client = client
+        defer { withExtendedLifetime(session) {} }
+        let vm = ConversationViewModel(chatJID: "123@s.whatsapp.net", client: client, session: session)
         let chats = ChatListViewModel(client: client, bootstrap: false)
         chats.chats = [Chat(jid: vm.chatJID, name: "Peer", lastMessage: "message", lastTimestamp: 0, unread: 2)]
-        vm.chatList = chats
+        session.chatList = chats
         vm.messages = [UIMessage(id: "inbound", chatJID: vm.chatJID, senderJID: "peer",
                                  fromMe: false, timestamp: .now, body: .text("message"))]
         let presentation = Presentation()

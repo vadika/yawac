@@ -22,8 +22,7 @@ final class SessionReconnectCatchupTests: XCTestCase {
 
     func testSkipsWhenInitialBackfillIncomplete() async throws {
         let stub = try StubRecentHistoryClient.make()
-        let session = SessionViewModel()
-        session.client = stub
+        let session = RecoveryCoordinator(client: stub)
 
         await session.requestRecentHistoryIfNeeded(for: "12345@s.whatsapp.net")
 
@@ -33,8 +32,7 @@ final class SessionReconnectCatchupTests: XCTestCase {
     func testRequestsOnlyTheRelevantChatOncePerSession() async throws {
         UserDefaults.standard.set(true, forKey: Self.flagKey)
         let stub = try StubRecentHistoryClient.make()
-        let session = SessionViewModel()
-        session.client = stub
+        let session = RecoveryCoordinator(client: stub)
 
         await session.requestRecentHistoryIfNeeded(for: "12345@s.whatsapp.net")
         await session.requestRecentHistoryIfNeeded(for: "12345@s.whatsapp.net")
@@ -48,8 +46,7 @@ final class SessionReconnectCatchupTests: XCTestCase {
     func testDifferentRelevantChatsEachGetOneRequest() async throws {
         UserDefaults.standard.set(true, forKey: Self.flagKey)
         let stub = try StubRecentHistoryClient.make()
-        let session = SessionViewModel()
-        session.client = stub
+        let session = RecoveryCoordinator(client: stub)
 
         await session.requestRecentHistoryIfNeeded(for: "12345@s.whatsapp.net")
         await session.requestRecentHistoryIfNeeded(for: "67890@s.whatsapp.net")
@@ -62,8 +59,7 @@ final class SessionReconnectCatchupTests: XCTestCase {
     func testFailedRequestCanRetry() async throws {
         UserDefaults.standard.set(true, forKey: Self.flagKey)
         let stub = try StubRecentHistoryClient.make(failFirst: true)
-        let session = SessionViewModel()
-        session.client = stub
+        let session = RecoveryCoordinator(client: stub)
 
         await session.requestRecentHistoryIfNeeded(for: "12345@s.whatsapp.net")
         await session.requestRecentHistoryIfNeeded(for: "12345@s.whatsapp.net")

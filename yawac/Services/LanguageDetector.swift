@@ -23,7 +23,7 @@ import NaturalLanguage
 ///    hashValue. `String.hashValue` is per-process randomized and has
 ///    collision risk; using the text itself eliminates both. Memory
 ///    impact is bounded by the per-message text length × 512.
-/// 4. Disk cache (~/Library/Caches/<bundle>/LanguageDetector.json)
+/// 4. Disk cache (~/Library/Caches/<bundle>/LanguageDetector-hashes.json)
 ///    persists detections across launches. The file is loaded once at
 ///    first call and written back on a debounced timer when new
 ///    entries land. Keeps cold-launch scrolls cheap.
@@ -75,7 +75,8 @@ enum LanguageDetector {
 
         // Lazy first-time disk load. Cheap when file doesn't exist.
         ensureDiskLoaded()
-        if let fromDisk = diskQueue.sync(execute: { diskMap[trimmed] }) {
+        let diskKey = AppPaths.digest(trimmed)
+        if let fromDisk = diskQueue.sync(execute: { diskMap[diskKey] }) {
             let ns = fromDisk as NSString
             cache.setObject(ns, forKey: key)
             return fromDisk == "-" ? nil : fromDisk
@@ -93,7 +94,7 @@ enum LanguageDetector {
 
         cache.setObject((result ?? "-") as NSString, forKey: key)
         diskQueue.async {
-            diskMap[trimmed] = result ?? "-"
+            diskMap[diskKey] = result ?? "-"
             dirty = true
             scheduleDiskFlush()
         }
@@ -110,7 +111,7 @@ enum LanguageDetector {
         let bundle = Bundle.main.bundleIdentifier ?? "yawac"
         return caches
             .appendingPathComponent(bundle, isDirectory: true)
-            .appendingPathComponent("LanguageDetector.json")
+            .appendingPathComponent("LanguageDetector-hashes.json")
     }
 
     private static func ensureDiskLoaded() {

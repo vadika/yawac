@@ -20,7 +20,9 @@ struct AvatarView: View {
     }
 
     var body: some View {
-        let key = cacheKey
+        let jidKey = cacheKey
+        let avatars = session.avatars
+        let key = avatars?.file(for: jidKey).path ?? ""
         let client = session.client
         let image = ThumbnailCache.shared.avatarImage(forCacheKey: key)
             ?? (loadedKey == key ? loadedImage : nil)
@@ -40,9 +42,9 @@ struct AvatarView: View {
         .frame(width: size, height: size)
         .clipShape(.circle)
         .task(id: "\(key)|\(invalidation)|\(client != nil)") {
-            guard let client else { return }
+            guard let client, let avatars else { return }
             let image = await ThumbnailCache.shared.loadAvatar(key: key) {
-                await AvatarCache.shared.ensure(jid: key, using: client)
+                await avatars.ensure(jid: jidKey, using: client)
             }
             guard !Task.isCancelled else { return }
             loadedKey = key

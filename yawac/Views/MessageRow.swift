@@ -98,7 +98,7 @@ private struct ReactionChip: View {
 /// ConversationView callsite short-circuit body re-evaluation for
 /// rows whose data inputs haven't changed. The previous behavior —
 /// any mutation to `vm.receiptStatus[id]` /
-/// `vm.reactionsBySender[id]` / `vm.localPaths[id]` invalidates
+/// `vm.reactionsBySender[id]` / `vm.media.localPaths[id]` invalidates
 /// EVERY observer of those `@Observable` dicts, which is every
 /// MessageRow visible — re-evaluated every row's body on every
 /// receipt event, firing `RightClickCatcher.updateNSView` for each

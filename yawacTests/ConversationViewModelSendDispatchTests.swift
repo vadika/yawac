@@ -1,4 +1,5 @@
 import XCTest
+import SwiftData
 @testable import yawac
 
 @MainActor
@@ -60,5 +61,27 @@ final class ConversationViewModelSendDispatchTests: XCTestCase {
         // No staged items of any kind — must not throw or mutate state.
         await vm.sendPendingAttachments()
         XCTAssertTrue(vm.messages.isEmpty)
+    }
+}
+
+extension XCTestCase {
+    @MainActor
+    func sendingConversation(client: WAClient, jid: String = "1@s.whatsapp.net") async throws -> ConversationViewModel {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let schema = Schema([PersistedMessage.self, PersistedChat.self, PersistedReaction.self,
+                             PersistedPollVote.self, PersistedFolder.self])
+        let container = try ModelContainer(for: schema, configurations:
+            ModelConfiguration(schema: schema, url: directory.appendingPathComponent("messages.store")))
+        let session = SessionViewModel(container: container)
+        await session.prepare(client: client, container: container)
+        addTeardownBlock {
+            await session.stopSessionWork()
+            try FileManager.default.removeItem(at: directory)
+        }
+        let vm = ConversationViewModel(chatJID: jid, client: client, context: container.mainContext, session: session)
+        session.chatList?.upsertStubChat(jid: jid, displayName: "Test")
+        session.currentConversation = vm
+        return vm
     }
 }

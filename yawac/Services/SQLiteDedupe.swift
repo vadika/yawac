@@ -3,6 +3,13 @@ import SQLite3
 
 /// Read-only summaries of the configured SwiftData store.
 enum SQLiteDedupe {
+    // Bound parameter counts for both SwiftData predicates and raw SQLite.
+    static func forEachIDBatch(_ ids: [String], _ body: ([String]) throws -> Void) rethrows {
+        let limit = 500
+        for start in stride(from: 0, to: ids.count, by: limit) {
+            try body(Array(ids[start...].prefix(limit)))
+        }
+    }
 
     /// Read-only scan: returns `(chatJID, latestTimestamp, latestText, latestKind)`
     /// per chat by selecting MAX(timestamp) grouped by chatJID. Used by
@@ -144,7 +151,7 @@ enum SQLiteDedupe {
 
     /// Read-only scan: returns `(bareSenderJID, mostRecentPushName)` for
     /// every distinct sender that has at least one persisted push name.
-    /// Used at startup to rebuild `SessionViewModel.contactNames` so
+    /// Used at startup to rebuild `ContactDirectory` so
     /// historical messages render with names instead of raw user ids.
     static func sendersWithPushNames(at storeURL: URL) -> [(jid: String, name: String)] {
         guard FileManager.default.fileExists(atPath: storeURL.path) else { return [] }

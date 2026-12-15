@@ -131,7 +131,7 @@ struct AccountPanel: View {
             label: "Full history sync",
             sublabel: fullSyncSublabel(s),
             showChevron: !s.inFlight,
-            onTap: { session.startFullHistorySync() }
+            onTap: { session.recovery?.startFullHistorySync() }
         )
         if s.inFlight {
             // F29: phone reports progress=0 on FULL_HISTORY_SYNC_ON_DEMAND
@@ -155,7 +155,7 @@ struct AccountPanel: View {
         }
     }
 
-    private func fullSyncSublabel(_ s: SessionViewModel.FullSyncState) -> String {
+    private func fullSyncSublabel(_ s: RecoveryCoordinator.FullSyncState) -> String {
         // F29: dropped the percent from in-flight sublabel — phone's
         // progress field is unreliable here (see F29 comment in
         // fullHistorySyncRow). Chunks + message count are honest.

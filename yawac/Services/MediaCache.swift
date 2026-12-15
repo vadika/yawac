@@ -1,16 +1,15 @@
 import Foundation
 
-/// Singleton actor that owns the on-disk media cache directory.
+/// Account-scoped actor that owns the on-disk media cache directory.
 /// Downloads via WAClient are wired up here so concurrent renders
 /// of the same message ID share a single in-flight task.
 actor MediaCache {
-    static let shared = MediaCache()
     private var inflight: [String: Task<URL, Error>] = [:]
-    private let baseDir: URL
+    nonisolated let baseDir: URL
 
-    init() {
-        self.baseDir = (try? AppPaths.mediaCacheURL()) ??
-                       URL(filePath: NSTemporaryDirectory())
+    init(baseDir: URL) {
+        self.baseDir = baseDir
+        try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
     }
 
     func file(for messageID: String, ext: String) -> URL {
@@ -28,6 +27,7 @@ actor MediaCache {
     /// Returns `.failed` with a reason on download error so callers can surface it.
     func ensure(messageID: String, ext: String,
                 refJSON: String?, using client: WAClient) async -> Result {
+        guard !messageID.contains("/"), !ext.contains("/") else { return .failed("Invalid media filename") }
         let url = file(for: messageID, ext: ext)
         if FileManager.default.fileExists(atPath: url.path) { return .file(url) }
         guard let refJSON else { return .missingRef }

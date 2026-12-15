@@ -9,46 +9,29 @@ extension Notification.Name {
 }
 
 actor AvatarCache {
-    static let shared = AvatarCache()
     private var inflight: [String: (id: UUID, task: Task<URL?, Never>)] = [:]
     private var negativeCache: Set<String> = []
-    private let baseDir: URL
+    private let mediaBase: URL
+    private var baseDir: URL { mediaBase.appendingPathComponent("avatars", isDirectory: true) }
     // Throttle concurrent profile-picture HTTP calls — too many in
     // flight at once trips WhatsApp's 429 IQ rate limiter (no global
     // IQ throttle on the bridge side; see docs/TODO.md "Rate limits").
     private let semaphore = AvatarSemaphore(limit: 4)
 
-    init() {
-        let mediaBase = (try? AppPaths.mediaCacheURL()) ??
-                        URL(filePath: NSTemporaryDirectory())
-        let dir = mediaBase.appendingPathComponent("avatars", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.baseDir = dir
+    init(mediaBase: URL) {
+        self.mediaBase = mediaBase
+        try? FileManager.default.createDirectory(at: mediaBase.appendingPathComponent("avatars"), withIntermediateDirectories: true)
     }
 
-    /// Returns the deterministic cache URL for a JID (file may not
-    /// exist). Public + nonisolated so SwiftUI views can sync-probe
-    /// without an actor hop.
-    nonisolated static func cachedURL(for jid: String) -> URL? {
-        let fm = FileManager.default
-        guard let caches = try? fm.url(for: .cachesDirectory, in: .userDomainMask,
-                                       appropriateFor: nil, create: false) else {
-            return nil
-        }
-        let dir = caches.appendingPathComponent("yawac-media/avatars",
-                                                isDirectory: true)
+    nonisolated static func cachedURL(for jid: String, mediaBase: URL) -> URL {
         let safe = jid.replacingOccurrences(of: "@", with: "_")
                       .replacingOccurrences(of: "/", with: "_")
                       .replacingOccurrences(of: ":", with: "_")
-        return dir.appendingPathComponent("\(safe).jpg")
+        return mediaBase.appendingPathComponent("avatars/\(safe).jpg")
     }
 
-    private func file(for jid: String) -> URL {
-        // Sanitize JID for filename (replace @ and / with _)
-        let safe = jid.replacingOccurrences(of: "@", with: "_")
-                      .replacingOccurrences(of: "/", with: "_")
-                      .replacingOccurrences(of: ":", with: "_")
-        return baseDir.appendingPathComponent("\(safe).jpg")
+    nonisolated func file(for jid: String) -> URL {
+        Self.cachedURL(for: jid, mediaBase: mediaBase)
     }
 
     /// Drop the on-disk cache + negative-cache entry so the next ensure()
@@ -72,7 +55,7 @@ actor AvatarCache {
         inflight[jid] = nil
         let key = jid
         await MainActor.run {
-            ThumbnailCache.shared.invalidateAvatar(forCacheKey: key)
+            ThumbnailCache.shared.invalidateAvatar(forCacheKey: url.path)
             NotificationCenter.default.post(
                 name: .avatarCacheInvalidated,
                 object: nil,

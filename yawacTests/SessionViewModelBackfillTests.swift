@@ -40,11 +40,9 @@ final class SessionViewModelBackfillTests: XCTestCase {
         try context.save()
 
         let stub = try StubBackfillClient.make()
-        let svm = SessionViewModel()
-        svm.client = stub
-        svm.modelContext = context
+        let recovery = RecoveryCoordinator(client: stub, container: context.container)
 
-        await svm.requestHistoryBackfillIfNeeded()
+        await recovery.requestHistoryBackfillIfNeeded()
 
         let snap = stub.snapshot()
         XCTAssertEqual(snap.count, 1)
@@ -70,11 +68,9 @@ final class SessionViewModelBackfillTests: XCTestCase {
         try context.save()
 
         let stub = try StubBackfillClient.make()
-        let svm = SessionViewModel()
-        svm.client = stub
-        svm.modelContext = context
+        let recovery = RecoveryCoordinator(client: stub, container: context.container)
 
-        await svm.requestHistoryBackfillIfNeeded()
+        await recovery.requestHistoryBackfillIfNeeded()
 
         let snap = stub.snapshot()
         XCTAssertEqual(snap.count, 0)
@@ -90,11 +86,9 @@ final class SessionViewModelBackfillTests: XCTestCase {
         UserDefaults.standard.set(false, forKey: Self.flagKey)
         let context = try makeInMemoryContext()
         let stub = try StubBackfillClient.make()
-        let svm = SessionViewModel()
-        svm.client = stub
-        svm.modelContext = context
+        let recovery = RecoveryCoordinator(client: stub, container: context.container)
 
-        await svm.requestHistoryBackfillIfNeeded()
+        await recovery.requestHistoryBackfillIfNeeded()
 
         let snap = stub.snapshot()
         XCTAssertEqual(snap.count, 1)
@@ -111,7 +105,7 @@ final class SessionViewModelBackfillTests: XCTestCase {
 /// over a throwaway temp directory keeps gomobile happy, then individual
 /// methods are overridden to record their arguments.
 ///
-/// SessionViewModel invokes `requestFullHistorySync` from a `Task.detached`,
+/// RecoveryCoordinator invokes `requestFullHistorySync` from a `Task.detached`,
 /// so the override runs off-main. Captured state lives in an NSLock-guarded
 /// box so the test's MainActor assertions see the value the bridge call
 /// produced (the producing task is `await`-ed via `.value` before

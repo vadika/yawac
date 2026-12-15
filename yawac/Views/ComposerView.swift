@@ -147,38 +147,12 @@ struct ComposerView: View {
         }
         .sheet(isPresented: $showContactPicker) {
             ContactPickerSheet(
-                model: ContactPickerSheetModel(contacts: contactsForPicker),
+                model: ContactPickerSheetModel(contacts: session.directory.pickerContacts()),
                 onSend: { payloads in
                     for p in payloads { vm.stageContact(p) }
                 }
             )
         }
-    }
-
-    /// Contact list passed to `ContactPickerSheet`. Mirrors the dedup
-    /// pattern from `ChatListView.contactsForPicker`: walk
-    /// `session.contactNames`, prefer the PN form over `@lid` when both
-    /// are known, and drop self.
-    private var contactsForPicker: [BridgeContact] {
-        guard let client = session.client else { return [] }
-        let selfKey = JIDNormalize.canonical(client.ownJID, client: client)
-        var byKey: [String: BridgeContact] = [:]
-        for (jid, name) in session.contactNames {
-            let key = JIDNormalize.canonical(jid, client: client)
-            if key == selfKey { continue }
-            if let existing = byKey[key] {
-                if existing.jid.hasSuffix("@lid"), !key.hasSuffix("@lid") {
-                    byKey[key] = BridgeContact(
-                        jid: key, name: name,
-                        pushName: nil, fullName: nil, businessName: nil)
-                }
-                continue
-            }
-            byKey[key] = BridgeContact(
-                jid: key, name: name,
-                pushName: nil, fullName: nil, businessName: nil)
-        }
-        return Array(byKey.values)
     }
 
     /// Local NSEvent monitor watching for ⌘V while the composer is
@@ -507,11 +481,11 @@ struct ComposerView: View {
         guard case .media(let kind, _, _, let embedded, _, _) = m.body,
               kind == "image" || kind == "sticker" || kind == "video"
         else { return nil }
-        // MessageRow resolves media via vm.localPaths (populated from
+        // MessageRow resolves media via vm.media.localPaths (populated from
         // MediaCache + persisted store) — embedded localPath on the
         // UIMessage is often nil for inbound media until it lands. Look
         // up by message id first, then fall back to the embedded path.
-        if let resolved = vm.localPaths[m.id], !resolved.isEmpty {
+        if let resolved = vm.media.localPaths[m.id], !resolved.isEmpty {
             return resolved
         }
         return embedded

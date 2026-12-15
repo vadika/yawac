@@ -8,7 +8,7 @@ import SwiftData
 ///      returns the user's selected option hashes — the in-memory
 ///      branch fired by `ConversationView.event` when the chat is
 ///      open during the bridge sweep.
-///   2. `ConversationViewModel.buildHistorySnapshot` hydrates
+///   2. `ConversationHistoryReader.buildHistorySnapshot` hydrates
 ///      `pollVotes` from `PersistedPollVote` rows for visible poll
 ///      IDs — the cold-open branch fired when the chat was closed
 ///      during the sweep and the user opens it later.
@@ -81,7 +81,7 @@ final class ConversationViewModelPollHistoryTests: XCTestCase {
         try context.save()
 
         let snap = await Task.detached { [chatJID, container] in
-            ConversationViewModel.buildHistorySnapshot(
+            ConversationHistoryReader.buildHistorySnapshot(
                 chatJID: chatJID,
                 container: container,
                 canonicalize: { $0 },
@@ -111,7 +111,7 @@ final class ConversationViewModelPollHistoryTests: XCTestCase {
         try context.save()
 
         let snap = await Task.detached { [chatJID, container] in
-            ConversationViewModel.buildHistorySnapshot(
+            ConversationHistoryReader.buildHistorySnapshot(
                 chatJID: chatJID,
                 container: container,
                 canonicalize: { $0 },
@@ -138,7 +138,7 @@ final class ConversationViewModelPollHistoryTests: XCTestCase {
         try context.save()
 
         let first = await Task.detached { [container] in
-            ConversationViewModel.buildHistorySnapshot(
+            ConversationHistoryReader.buildHistorySnapshot(
                 chatJID: jid, container: container,
                 canonicalize: { $0 }, limit: 3)
         }.value
@@ -148,7 +148,7 @@ final class ConversationViewModelPollHistoryTests: XCTestCase {
         let firstCursor = try XCTUnwrap(first.olderCursor)
 
         let second = await Task.detached { [container] in
-            ConversationViewModel.buildEarlierSnapshot(
+            ConversationHistoryReader.buildEarlierSnapshot(
                 chatJID: jid, container: container,
                 cursor: firstCursor, limit: 3)
         }.value
@@ -157,7 +157,7 @@ final class ConversationViewModelPollHistoryTests: XCTestCase {
         let secondCursor = try XCTUnwrap(second.olderCursor)
 
         let third = await Task.detached { [container] in
-            ConversationViewModel.buildEarlierSnapshot(
+            ConversationHistoryReader.buildEarlierSnapshot(
                 chatJID: jid, container: container,
                 cursor: secondCursor, limit: 3)
         }.value
@@ -179,19 +179,19 @@ final class ConversationViewModelPollHistoryTests: XCTestCase {
         try context.save()
 
         let first = await Task.detached { [container] in
-            ConversationViewModel.buildHistorySnapshot(
+            ConversationHistoryReader.buildHistorySnapshot(
                 chatJID: jid, container: container,
                 canonicalize: { $0 }, limit: 2)
         }.value
         let firstCursor = try XCTUnwrap(first.olderCursor)
         let second = await Task.detached { [container] in
-            ConversationViewModel.buildEarlierSnapshot(
+            ConversationHistoryReader.buildEarlierSnapshot(
                 chatJID: jid, container: container,
                 cursor: firstCursor, limit: 2)
         }.value
         let secondCursor = try XCTUnwrap(second.olderCursor)
         let third = await Task.detached { [container] in
-            ConversationViewModel.buildEarlierSnapshot(
+            ConversationHistoryReader.buildEarlierSnapshot(
                 chatJID: jid, container: container,
                 cursor: secondCursor, limit: 2)
         }.value
@@ -271,7 +271,7 @@ final class ConversationViewModelPollHistoryTests: XCTestCase {
         let recorder = JIDPrewarmRecorder()
 
         _ = await Task.detached { [container] in
-            ConversationViewModel.buildHistorySnapshot(
+            ConversationHistoryReader.buildHistorySnapshot(
                 chatJID: jid, container: container,
                 canonicalize: { $0 },
                 prewarmJIDs: { recorder.record($0) },

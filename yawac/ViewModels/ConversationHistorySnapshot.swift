@@ -20,10 +20,10 @@ struct ConversationHistoryCursor: Sendable, Equatable {
     let messageID: String
 }
 
-/// Immutable result of a background `ConversationViewModel` history /
+/// Immutable result of a background history /
 /// load-earlier build. Carries everything the view needs to render the
 /// chat after a single MainActor commit step. See
-/// `ConversationViewModel.buildHistorySnapshot` for the producer and
+/// `ConversationHistoryReader.buildHistorySnapshot` for the producer and
 /// `applyHistorySnapshot` for the consumer.
 struct ConversationHistorySnapshot: Sendable {
     let messages: [UIMessage]
@@ -33,34 +33,10 @@ struct ConversationHistorySnapshot: Sendable {
     let reactionsBySender: [String: [String: String]]  // msgID → senderJID → emoji
     let pollVotes: [String: [String: Set<String>]]      // msgID → optionHash → voterJIDs
     let localPaths: [String: String]
-    /// Pre-decoded `NSImage`s for the last ~30 image/sticker rows
-    /// with on-disk media — keyed by absolute path. Consumed by
-    /// `ThumbnailCache.preheat(_:)` BEFORE `self.messages = ...` so
-    /// the LazyVStack's first paint of visible image bubbles hits the
-    /// in-memory cache synchronously instead of starting from a
-    /// placeholder. Decoded off-MainActor inside the snapshot builder
-    /// (was raw `Data` until F39+; carrying `NSImage` here is safe
-    /// because `NSImage` ships its bytes across actors fine and the
-    /// snapshot is consumed once on MainActor). Capped at 30 entries
-    /// / 5 MB per source file by the builder.
+    /// Up to 20 images and 20 video thumbnails keyed by source path,
+    /// plus 60 avatars keyed by account-specific avatar path.
     let preheatThumbs: [String: PreheatImage]
-    /// Pre-decoded video thumbnail `NSImage`s for the last ~30 video
-    /// rows whose SHA disk cache already exists — keyed by the
-    /// SOURCE video file path (NOT the SHA PNG path; the cache key
-    /// matches what `ThumbnailCache.videoImage(forPath:)` is called
-    /// with at body time). Consumed by
-    /// `ThumbnailCache.preheatVideo(_:)` BEFORE `self.messages = ...`.
-    /// Decoded off-MainActor inside the snapshot builder. Capped at
-    /// 30 entries / 5 MB per source file by the builder.
     let preheatVideoThumbs: [String: PreheatImage]
-    /// Pre-decoded avatar `NSImage`s for the distinct senders in the
-    /// last visible message window — keyed by canonical JID cache
-    /// key. The highest-impact preheat since every message row has
-    /// an `AvatarView` and group threads contain many distinct
-    /// senders. Consumed by `ThumbnailCache.preheatAvatar(_:)`
-    /// BEFORE `self.messages = ...` (F12). Decoded off-MainActor
-    /// inside the snapshot builder. Capped at 60 entries / 5 MB per
-    /// source file by the builder.
     let preheatAvatars: [String: PreheatImage]
     let initialAnchorID: String?
     let unreadInboundIDs: Set<String>
@@ -85,13 +61,13 @@ struct ConversationHistorySnapshot: Sendable {
         let id: String
         let kind: String
         let refJSON: String
+        let fileName: String?
     }
     struct ExpiredEntry: Sendable {
         let id: String
         let timestamp: Date
     }
     struct Timings: Sendable {
-        let scrubMs: Double
         let fetchMs: Double
         let mapMs: Double
         let totalMs: Double

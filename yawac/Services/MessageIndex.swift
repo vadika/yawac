@@ -54,10 +54,6 @@ final class MessageIndex {
         case failed(String)
     }
 
-    // MARK: - Singleton + init
-
-    static let shared = MessageIndex(storeURL: defaultStoreURL())
-
     let storeURL: URL
     private let queue = DispatchQueue(label: "yawac.MessageIndex")
     // Must be @ObservationIgnored. Same trap as F14: MessageIndex is
@@ -74,17 +70,12 @@ final class MessageIndex {
 
     init(storeURL: URL) {
         self.storeURL = storeURL
-        // Restore the cached own push name + bare JID from a prior
-        // launch so the bootstrap walk (which runs before .connected
-        // fires the live setters) gets non-empty values.
-        self.ownPushName = UserDefaults.standard
-            .string(forKey: "messageIndexOwnPushName") ?? ""
-        let cachedJID = UserDefaults.standard
-            .string(forKey: "messageIndexOwnBareJID") ?? ""
-        self.ownBareJID = cachedJID
+        self.ownPushName = UserDefaults.standard.string(forKey: Self.nameKey(storeURL)) ?? ""
     }
 
-    private static func defaultStoreURL() -> URL { AppPaths.messageStoreURL }
+    private static func nameKey(_ url: URL) -> String {
+        url == AppPaths.messageStoreURL ? "messageIndexOwnPushName" : "messageIndexOwnPushName." + AppPaths.digest(url.path)
+    }
 
     // MARK: - Schema
 
@@ -160,8 +151,11 @@ final class MessageIndex {
             ensureSchemaLocked()
             try checked("BEGIN IMMEDIATE;")
             do {
-                for id in removing + upserts.map(\.messageID) {
-                    guard execStep(sql: "DELETE FROM MessageFTS WHERE msgid = ?;", binds: [.text(id)]) else {
+                // FTS5 stores msgid as UNINDEXED. Scan once per batch of IDs.
+                try SQLiteDedupe.forEachIDBatch(removing + upserts.map(\.messageID)) { ids in
+                    let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+                    guard execStep(sql: "DELETE FROM MessageFTS WHERE msgid IN (\(placeholders));",
+                                   binds: ids.map(Bind.text)) else {
                         throw IndexError(message: "Could not update search index")
                     }
                 }
@@ -217,7 +211,6 @@ final class MessageIndex {
         let bare = JIDNormalize.bare(jid)
         guard !bare.isEmpty else { return }
         queue.sync { ownBareJID = bare }
-        UserDefaults.standard.set(bare, forKey: "messageIndexOwnBareJID")
     }
 
     /// Returns the sender string we should index for a row. Own outbound
@@ -245,7 +238,7 @@ final class MessageIndex {
         guard !trimmed.isEmpty else { return }
         queue.sync { ownPushName = trimmed }
         UserDefaults.standard.set(
-            trimmed, forKey: "messageIndexOwnPushName")
+            trimmed, forKey: Self.nameKey(storeURL))
     }
 
     func delete(messageID: String) {

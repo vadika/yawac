@@ -40,10 +40,6 @@ final class FakeWAClient: WAClient {
 @MainActor
 final class ConversationViewModelPollCreateTests: XCTestCase {
 
-    private func makeVM(client: WAClient) -> ConversationViewModel {
-        ConversationViewModel(chatJID: "12@s.whatsapp.net", client: client)
-    }
-
     func testSendPollTrimsAndDropsEmpty() async throws {
         let fake = try FakeWAClient.make()
         fake.cannedPollResult = BridgeSendPollResult(
@@ -56,7 +52,7 @@ final class ConversationViewModelPollCreateTests: XCTestCase {
                     BridgePollOption(name: "B", hash: "hb"),
                 ],
                 selectableCount: 1))
-        let vm = makeVM(client: fake)
+        let vm = try await sendingConversation(client: fake, jid: "12@s.whatsapp.net")
 
         await vm.sendPoll(question: "  Q  ",
                           options: ["A", "  ", "B", ""],
@@ -79,7 +75,7 @@ final class ConversationViewModelPollCreateTests: XCTestCase {
                                 BridgePollOption(name: "B", hash: "hb"),
                              ],
                              selectableCount: 0))
-        let vm = makeVM(client: fake)
+        let vm = try await sendingConversation(client: fake, jid: "12@s.whatsapp.net")
         await vm.sendPoll(question: "Q",
                           options: ["A", "B"],
                           allowMultiple: true)
@@ -88,7 +84,7 @@ final class ConversationViewModelPollCreateTests: XCTestCase {
 
     func testSendPollNoopOnTooFewOptions() async throws {
         let fake = try FakeWAClient.make()
-        let vm = makeVM(client: fake)
+        let vm = try await sendingConversation(client: fake, jid: "12@s.whatsapp.net")
         await vm.sendPoll(question: "Q",
                           options: ["A", "   "],
                           allowMultiple: false)
@@ -98,7 +94,7 @@ final class ConversationViewModelPollCreateTests: XCTestCase {
 
     func testSendPollNoopOnEmptyQuestion() async throws {
         let fake = try FakeWAClient.make()
-        let vm = makeVM(client: fake)
+        let vm = try await sendingConversation(client: fake, jid: "12@s.whatsapp.net")
         await vm.sendPoll(question: "   ",
                           options: ["A", "B"],
                           allowMultiple: false)
@@ -107,7 +103,7 @@ final class ConversationViewModelPollCreateTests: XCTestCase {
 
     func testSendPollNoopOnTooManyOptions() async throws {
         let fake = try FakeWAClient.make()
-        let vm = makeVM(client: fake)
+        let vm = try await sendingConversation(client: fake, jid: "12@s.whatsapp.net")
         let thirteen = (1...13).map { "Option \($0)" }
         await vm.sendPoll(question: "Q",
                           options: thirteen,
@@ -119,7 +115,7 @@ final class ConversationViewModelPollCreateTests: XCTestCase {
     func testSendPollOnErrorSetsTransientError() async throws {
         let fake = try FakeWAClient.make()
         fake.pollError = NSError(domain: "x", code: 1)
-        let vm = makeVM(client: fake)
+        let vm = try await sendingConversation(client: fake, jid: "12@s.whatsapp.net")
         vm.showPollComposer = true
         await vm.sendPoll(question: "Q",
                           options: ["A", "B"],

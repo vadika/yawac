@@ -132,6 +132,7 @@ extension PersistedMessage {
         var m = UIMessage(
             id: p.id, chatJID: p.chatJID, senderJID: p.senderJID,
             fromMe: p.fromMe, timestamp: p.timestamp, body: body)
+        m.hasMediaReference = p.mediaRefJSON != nil
         m.editedAt = p.editedAt
         m.revokedAt = p.revokedAt
         m.revokedBy = p.revokedBy

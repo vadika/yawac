@@ -14,7 +14,10 @@ struct AppRoot: View {
             case .needsPair:
                 LoginView()
             case .ready:
-                ContentView()
+                if let container = session.container {
+                    ContentView(lastChatKey: session.preference("yawac.lastSelectedChatJID"))
+                        .modelContainer(container)
+                }
             case .error(let msg):
                 Text("Error: \(msg)")
                     .scaledUI(13)

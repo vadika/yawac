@@ -8,7 +8,11 @@ struct ContentView: View {
     @State private var chatSearch: ChatSearchViewModel?
     @State private var shareQuery = ""
     /// Last selected chat JID, persisted across launches.
-    @AppStorage("yawac.lastSelectedChatJID") private var lastSelectedChatJID: String = ""
+    @AppStorage private var lastSelectedChatJID: String
+
+    init(lastChatKey: String) {
+        _lastSelectedChatJID = AppStorage(wrappedValue: "", lastChatKey)
+    }
 
     /// Sidebar selection is driven through `session.nav` so the
     /// navigation stack (BackBar) and the NavigationSplitView detail
@@ -53,7 +57,7 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             if let chatList, let chatSearch {
-                ChatListView(selection: selectedChat)
+                ChatListView(selection: selectedChat, folderKey: session.preference("yawac.selectedFolderID"))
                     .environment(chatList)
                     .environment(chatSearch)
                     // Fresh install lands with a 300pt sidebar; macOS
@@ -165,7 +169,7 @@ struct ContentView: View {
         }
         .task {
             guard let client = session.client, let vm = session.chatList else { return }
-            self.chatSearch = ChatSearchViewModel(listVM: vm, validator: client)
+            self.chatSearch = ChatSearchViewModel(listVM: vm, validator: client, messageIndex: session.messageWriter?.index)
             if let query = session.pendingShortcutQuery {
                 self.chatSearch?.query = query
                 session.pendingShortcutQuery = nil

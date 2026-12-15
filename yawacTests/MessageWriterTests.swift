@@ -117,13 +117,49 @@ final class MessageWriterTests: XCTestCase {
         XCTAssertEqual(index.countAll(), 0)
     }
 
+    func testSidebarBurstPreservesDraftAndUpdatesChangedPreviews() async throws {
+        let container = try container()
+        let writer = MessageWriter(container: container, canonicalize: { $0 })
+        let list = ChatListViewModel(client: nil, context: container.mainContext, bootstrap: false)
+        let contacts = (0..<1500).map {
+            BridgeContact(jid: "\($0)@s.whatsapp.net", name: "Contact \($0)",
+                          pushName: nil, fullName: nil, businessName: nil)
+        }
+        let clock = ContinuousClock()
+        let sync = clock.measure { list.mergeContacts(contacts) }
+        let first = try XCTUnwrap(container.mainContext.fetch(FetchDescriptor<PersistedChat>(
+            predicate: #Predicate { $0.jid == "0@s.whatsapp.net" })).first)
+        first.draft = "unfinished"
+        try container.mainContext.save()
+
+        let operations = contacts.prefix(256).enumerated().map { i, contact in
+            MessageWriter.Operation.message(BridgeMessage(outgoing: UIMessage(
+                id: "m\(i)", chatJID: contact.jid, senderJID: "me", fromMe: true,
+                timestamp: Date(timeIntervalSince1970: 1700000000), body: .text("Preview \(i)")), ownJID: "456"))
+        }
+        let start = clock.now
+        let commit = try await writer.write(operations)
+        let write = start.duration(to: clock.now)
+        let flush = clock.measure {
+            list.applyCommittedMessages(commit.received, previews: commit.previews)
+            list.flushDirtyChats()
+        }
+        let stored = try ModelContext(container).fetch(FetchDescriptor<PersistedChat>())
+        XCTAssertEqual(stored.count, 1500)
+        XCTAssertEqual(stored.filter { $0.lastMessageText != nil }.count, 256)
+        XCTAssertEqual(stored.first { $0.jid == "0@s.whatsapp.net" }?.draft, "unfinished")
+        XCTAssertEqual(stored.first { $0.jid == "255@s.whatsapp.net" }?.lastMessageText, "Preview 255")
+        print("sidebar benchmark: 1500 contacts \(sync), 256 chats write \(write), publish and flush \(flush)")
+    }
+
     func testLargeBurstPersistsOneRowPerID() async throws {
         let container = try container()
         let index = MessageIndex(storeURL: url)
         let writer = MessageWriter(container: container, index: index, canonicalize: { $0 })
         let messages = try (0..<1500).map { try message("m\($0)") }
         let start = Date()
-        _ = try await writer.enqueue(messages + messages.prefix(100))
+        let outcomes = try await writer.enqueue(messages + messages.prefix(100))
+        XCTAssertEqual(outcomes.filter(\.alreadySeen).count, 100)
         XCTAssertEqual(try ModelContext(container).fetchCount(FetchDescriptor<PersistedMessage>()), 1500)
         XCTAssertEqual(index.countAll(), 1500)
         print("writer benchmark: 1500 unique + 100 replay messages, \(Date().timeIntervalSince(start)) seconds")
@@ -138,6 +174,64 @@ final class MessageWriterTests: XCTestCase {
         XCTAssertNil(commit.changed.first { $0.id == "m0" }?.editedAt)
         XCTAssertNotNil(commit.changed.first { $0.id == "m299" }?.editedAt)
         XCTAssertNotNil(commit.changed.first { $0.id == "m299" }?.revokedAt)
+    }
+
+    func testMetadataUpdatesKeepSearchContentAndSkipSidebarRefresh() async throws {
+        let index = MessageIndex(storeURL: url)
+        let writer = MessageWriter(container: try container(), index: index, canonicalize: { $0 })
+        _ = try await writer.enqueue([message()])
+        let metadata = try await writer.write([
+            .mutation(.mediaPath(id: "m1", path: "audio.ogg")),
+            .mutation(.star(id: "m1", chatJID: "123@lid", starred: true, at: .now))
+        ])
+        XCTAssertTrue(metadata.previews.isEmpty)
+        XCTAssertEqual(metadata.changed.map(\.id), ["m1"])
+        XCTAssertEqual(index.searchGlobal(query: "original", limit: 1).first?.messageID, "m1")
+        let updated = try await writer.write([
+            .mutation(.edit(id: "m1", chatJID: "123@lid", newText: "updated", at: .now)),
+            .mutation(.mediaExpired(id: "m1", expired: true))
+        ])
+        XCTAssertEqual(updated.previews.first?.text, "updated")
+        XCTAssertEqual(index.searchGlobal(query: "updated", limit: 1).first?.messageID, "m1")
+        XCTAssertTrue(index.searchGlobal(query: "original", limit: 1).isEmpty)
+    }
+
+    func testBulkReceiptsRespectChatBoundariesAndPendingTargets() async throws {
+        let writer = MessageWriter(container: try container(), canonicalize: { $0 })
+        let ids = (0..<600).map { "m\($0)" }
+        func sent(_ id: String, to jid: String) -> BridgeMessage {
+            BridgeMessage(outgoing: UIMessage(id: id, chatJID: jid, senderJID: "me", fromMe: true,
+                                              timestamp: .now, body: .text("hello")), ownJID: "456")
+        }
+        let jid = "123@s.whatsapp.net"
+        let other = "555@s.whatsapp.net"
+        _ = try await writer.enqueue(ids.map { sent($0, to: jid) } + [sent("other", to: other)])
+        let commit = try await writer.write([
+            .receipt(BridgeReceipt(chatJID: jid, senderJID: jid, messageIDs: ids + ["pending"],
+                                   status: "read", timestamp: 2)),
+            .mutation(.delivery(id: "other", status: "delivered"))
+        ])
+        XCTAssertTrue(commit.previews.isEmpty)
+        XCTAssertTrue(commit.changed.isEmpty)
+        XCTAssertEqual(commit.deliveryByChat[jid]?.count, ids.count)
+        XCTAssertEqual(commit.deliveryByChat[jid]?["m599"], .read)
+        XCTAssertEqual(commit.deliveryByChat[other], ["other": .delivered])
+        let next = try await writer.write([.message(sent("pending", to: jid))])
+        XCTAssertEqual(next.deliveryByChat[jid]?["pending"], .read)
+    }
+
+    func testPurgeEvictsPrefetchedRowsBeforeLaterMutations() async throws {
+        let container = try container()
+        let writer = MessageWriter(container: container, canonicalize: { $0 })
+        _ = try await writer.enqueue([message()])
+        let result = try await writer.write([
+            .purgeChat("123@lid"),
+            .mutation(.edit(id: "m1", chatJID: "123@lid", newText: "later", at: .now))
+        ])
+        XCTAssertTrue(result.changed.isEmpty)
+        XCTAssertEqual(try ModelContext(container).fetchCount(FetchDescriptor<PersistedMessage>()), 0)
+        _ = try await writer.enqueue([message()])
+        XCTAssertEqual(try read().text, "later")
     }
 
     func testReceiptAndVoteUpdatesSurviveDiskReopen() async throws {
@@ -174,6 +268,8 @@ final class MessageWriterTests: XCTestCase {
         let seed = ModelContext(store)
         let lid = PersistedChat(jid: "123@lid", name: "Alice", lastMessageText: "old", lastTimestamp: .now, unread: 2)
         let pn = PersistedChat(jid: "123@s.whatsapp.net", name: "123@s.whatsapp.net", lastMessageText: "older", lastTimestamp: .distantPast, unread: 3)
+        lid.ephemeralUpdatedAt = 42
+        lid.ephemeralExpirationSeconds = 86400
         seed.insert(lid); seed.insert(pn)
         seed.insert(PersistedChat(jid: "456:7@s.whatsapp.net", name: "Bob"))
         try seed.save()
@@ -187,6 +283,7 @@ final class MessageWriterTests: XCTestCase {
         let chats = try reopened.fetch(FetchDescriptor<PersistedChat>())
         XCTAssertEqual(chats.count, 2)
         XCTAssertEqual(chats.first { $0.jid == "123@s.whatsapp.net" }?.unread, 5)
+        XCTAssertEqual(chats.first { $0.jid == "123@s.whatsapp.net" }?.ephemeralExpirationSeconds, 86400)
         XCTAssertTrue(chats.contains { $0.jid == "456@s.whatsapp.net" })
         XCTAssertEqual(try reopened.fetch(FetchDescriptor<PersistedMessage>()).first?.chatJID, "123@s.whatsapp.net")
         XCTAssertEqual(try reopened.fetch(FetchDescriptor<PersistedPollVote>()).first?.chatJID, "123@s.whatsapp.net")

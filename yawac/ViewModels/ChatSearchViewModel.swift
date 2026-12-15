@@ -26,7 +26,7 @@ final class ChatSearchViewModel {
     private let validator: PhoneValidating
     private var debounceTask: Task<Void, Never>? = nil
     private(set) var messageHits: [MessageIndex.Hit] = []
-    private let messageIndex: MessageIndex
+    let messageIndex: MessageIndex?
     private var messageTask: Task<Void, Never>? = nil
     private var inviteLinkTask: Task<Void, Never>? = nil
 
@@ -36,7 +36,7 @@ final class ChatSearchViewModel {
 
     init(listVM: ChatListViewModel,
          validator: PhoneValidating,
-         messageIndex: MessageIndex = .shared) {
+         messageIndex: MessageIndex? = nil) {
         self.listVM = listVM
         self.validator = validator
         self.messageIndex = messageIndex
@@ -158,7 +158,7 @@ final class ChatSearchViewModel {
             messageHits = []
             return
         }
-        let idx = messageIndex
+        guard let idx = messageIndex else { return }
         let f = filters
         let chatFilter = globalChatFilter
         messageTask = Task { [weak self] in
@@ -193,7 +193,7 @@ final class ChatSearchViewModel {
     /// Async because the backing FTS5 GROUP BY blocks its serial queue —
     /// never call the index synchronously from a view body.
     func knownGlobalSendersAsync() async -> [(jid: String, name: String)] {
-        let idx = messageIndex
+        guard let idx = messageIndex else { return [] }
         return await Task.detached(priority: .userInitiated) {
             idx.distinctSendersGlobal()
         }.value

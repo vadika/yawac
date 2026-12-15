@@ -1,12 +1,8 @@
 import AppKit
 import Foundation
 import Observation
-import os
 import SwiftData
 import UniformTypeIdentifiers
-
-private let perfLog = Logger(subsystem: "dev.vadikas.yawac.yawac",
-                             category: "perf")
 
 /// A file the user picked but hasn't sent yet — staged in the composer so a
 /// caption can be added and the set edited before sending.
@@ -57,7 +53,8 @@ final class ConversationViewModel {
         }
     }
     var receiptStatus: [String: UIMessage.Status] = [:]
-    var localPaths: [String: String] = [:]
+    let history: ConversationHistory
+    let media: ConversationMedia
     /// Attachments staged in the composer, awaiting a caption / send.
     var pendingAttachments: [PendingAttachment] = []
     /// Locations staged in the composer alongside files / contacts. Kept
@@ -67,37 +64,13 @@ final class ConversationViewModel {
     var pendingLocations: [LocationPayload] = []
     /// Contact cards staged in the composer alongside files / locations.
     var pendingContacts: [ContactPayload] = []
-    /// Disappearing-messages timer (seconds) to thread through outbound
-    /// sends. Defaults to 0 (off); set by external wiring once the
-    /// chat-level disappearing state lands in CVM (T26-T28). Wiring it
-    /// here now lets every send call thread the field consistently.
-    var ephemeralExpirationSeconds: Int32 = 0
     // Per-message reactions: targetMessageID -> senderJID -> emoji.
     // Nested so removing/updating a sender's reaction is O(1).
     var reactionsBySender: [String: [String: String]] = [:]
     // Per-poll vote tally: pollMessageID -> optionHash -> Set<voterJID>.
     var pollVotes: [String: [String: Set<String>]] = [:]
-    var downloadErrors: [String: String] = [:]
     let client: WAClient
     private var context: ModelContext?
-    private let writer: MessageWriter?
-    @ObservationIgnored private var downloadTasks: [String: Task<Void, Never>] = [:]
-    // One retry-request per message id per session — avoids hammering the
-    // phone with redundant SendMediaRetryReceipt calls if download retries
-    // keep failing.
-    @ObservationIgnored private var retriesRequested: Set<String> = []
-    /// Set once per chat session after an auto-backfill burst for
-    /// expired media. Stops the loadHistory pass from re-firing the
-    /// burst on every refresh.
-    @ObservationIgnored private var didAutoRefetchExpired = false
-    // Keyset-paginated older-history state. Stored pages are loaded before
-    // the bridge is asked to retrieve anything from the phone.
-    @ObservationIgnored private var olderHistoryCursor: ConversationHistoryCursor?
-    private(set) var hasMoreStoredHistory = false
-    private(set) var loadingOlder = false
-    // Set only after a bridge history request yields no additional rows.
-    var olderUnavailable = false
-    private(set) var refreshingPolls = false
     var replyTarget: UIMessage?
     var editTarget:  UIMessage?
     /// Surfaces fire-and-forget error to the view (toast/banner). View
@@ -119,10 +92,11 @@ final class ConversationViewModel {
     /// load and from `ingest` on the fly. `markVisibleAsRead` drains
     /// entries as their rows clear the 2s viewport-dwell threshold.
     var unreadInboundIDs: Set<String> = []
-    /// Back-ref to the chat list so mutations (edit/revoke/delete-for-me)
-    /// can push an updated preview to the sidebar. Set by ConversationView
-    /// when the chat becomes active.
-    weak var chatList: ChatListViewModel?
+    private weak var session: SessionViewModel?
+    var chatList: ChatListViewModel? {
+        guard session?.client === client else { return nil }
+        return session?.chatList
+    }
 
     // MARK: - Sectioned timeline cache
     //
@@ -168,7 +142,7 @@ final class ConversationViewModel {
     }
 
     // MARK: - In-chat find bar
-    var messageIndex: MessageIndex = .shared
+    var messageIndex: MessageIndex?
     var findActive: Bool = false {
         didSet {
             if !findActive {
@@ -199,7 +173,7 @@ final class ConversationViewModel {
     /// Async because the backing FTS5 GROUP BY blocks its serial queue —
     /// never call the index synchronously from a view body.
     func knownSendersInChat(session: SessionViewModel) async -> [(jid: String, name: String)] {
-        let idx = messageIndex
+        guard let idx = messageIndex else { return [] }
         let jid = chatJID
         let rows = await Task.detached(priority: .userInitiated) {
             idx.distinctSendersInChat(jid: jid)
@@ -223,7 +197,7 @@ final class ConversationViewModel {
             return
         }
         let jid = chatJID
-        let idx = messageIndex
+        guard let idx = messageIndex else { return }
         let f = findFilters
         findTask = Task { [weak self, findDebounceMs] in
             try? await Task.sleep(for: .milliseconds(findDebounceMs))
@@ -244,7 +218,8 @@ final class ConversationViewModel {
         if q.isEmpty && findFilters.isEmpty {
             findHits = []; findCurrentIdx = 0; return
         }
-        let idx = messageIndex; let jid = chatJID
+        guard let idx = messageIndex else { return }
+        let jid = chatJID
         let f = findFilters
         let hits = await Task.detached(priority: .userInitiated) {
             idx.searchInChat(jid: jid, query: q, filters: f)
@@ -266,123 +241,40 @@ final class ConversationViewModel {
     }
 
     func jumpToQuoted(id: String) async {
-        // F36: always re-window when the loaded slice is large enough
-        // that scrollTo would beachball. Below the jumpWindowSize
-        // ceiling the LazyVStack handles cross-chat scrolls fine —
-        // skip the rebuild and use the existing fast path.
-        if messages.count <= Self.jumpWindowSize {
-            if messages.contains(where: { $0.id == id }) {
-                pendingScrollToID = id
-                return
-            }
-        } else {
-            // Re-window: replace `messages` with a smaller slice
-            // centered on the target's timestamp. Subsequent scrollTo
-            // is then fast because LazyVStack only has to compute
-            // ~jumpWindowSize layouts instead of 10k+.
-            if await rewindowAround(targetID: id) {
-                pendingScrollToID = id
-                return
-            }
-            // Fall through to the inject-single-row fallback below if
-            // the target persisted row can't be found.
-        }
-        // Row is outside the currently-loaded window — try to fetch from
-        // SwiftData and inject. (loadHistory pages from newest; the quoted
-        // target is by id, not by position.)
-        guard let context else {
-            transientError = "Original not available"
+        if messages.count > ConversationHistory.jumpWindowSize {
+            if await rewindowAround(targetID: id) { pendingScrollToID = id }
             return
         }
-        let descriptor = FetchDescriptor<PersistedMessage>(
-            predicate: #Predicate { $0.id == id })
-        guard let p = try? context.fetch(descriptor).first else {
-            transientError = "Original not available"
-            return
+        if !messages.contains(where: { $0.id == id }) {
+            do {
+                guard let row = try await history.window(targetID: id, before: 0, after: 0)?.first else {
+                    transientError = "Original not available"
+                    return
+                }
+                if messageIDs.insert(row.id).inserted {
+                    let idx = messages.firstIndex { ($0.timestamp, $0.id) > (row.timestamp, row.id) } ?? messages.count
+                    messages.insert(row, at: idx)
+                    invalidateTimeline()
+                }
+            } catch { return } // A newer jump or conversation replaced this one.
         }
-        let m = Self.uiMessage(from: p)
-
-        // Insert sorted by timestamp.
-        let idx = messages.firstIndex(where: { $0.timestamp > m.timestamp }) ?? messages.count
-        messages.insert(m, at: idx)
-        messageIDs.insert(m.id)
-        invalidateTimeline()
         pendingScrollToID = id
     }
 
-    /// F36: replace `messages` with a `jumpWindowSize`-row slice
-    /// centered on the row whose id is `targetID`. Returns `true` on
-    /// success, `false` if the persisted row can't be located. Used by
-    /// `jumpToQuoted` to shrink the visible LazyVStack so
-    /// `proxy.scrollTo` doesn't beachball.
-    ///
-    /// The three SwiftData fetches + UIMessage mapping run on a
-    /// detached background `ModelContext` bound to the shared
-    /// container; only the final `messages = …` commit hops back to
-    /// MainActor. Keeps the jump from freezing the UI on large chats.
+    /// Keep SwiftUI scroll-to work bounded for large timelines.
     func rewindowAround(targetID: String, beforeCount: Int? = nil) async -> Bool {
-        guard let container = context?.container else { return false }
-        let jid = chatJID
-        // F79: `beforeCount` controls how many rows BEFORE the target
-        // land in the slice. `proxy.scrollTo(target, .top)` must lay
-        // out every preceding row to compute the target's pixel
-        // offset, and each row's body eval runs NSDataDetector for
-        // link detection — 1250 preceding rows = seconds of beachball
-        // on rarely-opened large groups. Initial-scroll path uses
-        // `beforeCount: 0` so the target lands at position 0 and
-        // scrollTo's offset compute is O(0). Quote/find jumps keep
-        // the centered window for scroll-up context.
-        let beforeHalf = beforeCount ?? (Self.jumpWindowSize / 2)
-        let afterHalf = Self.jumpWindowSize - beforeHalf
-        let uiMessages = await Task.detached(priority: .userInitiated) {
-            () -> [UIMessage]? in
-            let bgCtx = ModelContext(container)
-            let targetDesc = FetchDescriptor<PersistedMessage>(
-                predicate: #Predicate { $0.id == targetID })
-            guard let target = (try? bgCtx.fetch(targetDesc))?.first else {
-                return nil
+        let size = ConversationHistory.jumpWindowSize
+        let before = min(max(0, beforeCount ?? size / 2), size - 1)
+        do {
+            guard let window = try await history.window(targetID: targetID, before: before, after: size - before - 1) else {
+                transientError = "Original not available"
+                return false
             }
-            let targetTs = target.timestamp
-            var beforeRows: [PersistedMessage] = []
-            if beforeHalf > 0 {
-                var beforeDesc = FetchDescriptor<PersistedMessage>(
-                    predicate: #Predicate {
-                        $0.chatJID == jid && $0.timestamp < targetTs
-                    },
-                    sortBy: [SortDescriptor(\.timestamp, order: .reverse)])
-                beforeDesc.fetchLimit = beforeHalf
-                beforeRows = (try? bgCtx.fetch(beforeDesc)) ?? []
-            }
-            var afterDesc = FetchDescriptor<PersistedMessage>(
-                predicate: #Predicate {
-                    $0.chatJID == jid && $0.timestamp >= targetTs
-                },
-                sortBy: [SortDescriptor(\.timestamp, order: .forward)])
-            afterDesc.fetchLimit = afterHalf
-            let afterRows = (try? bgCtx.fetch(afterDesc)) ?? []
-            let combined = beforeRows.reversed() + afterRows
-            // Build the [UIMessage] array entirely on the bg context —
-            // PersistedMessage instances must not cross actor
-            // boundaries.
-            return combined.map { Self.uiMessage(from: $0) }
-        }.value
-        guard let uiMessages else { return false }
-        messages = uiMessages
-        messageIDs = Set(uiMessages.map(\.id))
-        invalidateTimeline()
-        return true
-    }
-
-    /// F36: build a UIMessage from a PersistedMessage. Used by
-    /// `rewindowAround`. Mirrors the body-construction logic in
-    /// `buildHistorySnapshot` but factored into a shared helper so
-    /// both paths stay in sync. `nonisolated` so the detached fetch
-    /// task in `rewindowAround` can call it without hopping back to
-    /// MainActor — it only reads PersistedMessage stored properties
-    /// (which are safe on the bg ModelContext that fetched them) and
-    /// constructs a value-type UIMessage.
-    nonisolated private static func uiMessage(from message: PersistedMessage) -> UIMessage {
-        message.uiMessage
+            messages = window
+            messageIDs = Set(window.map(\.id))
+            invalidateTimeline()
+            return true
+        } catch { return false }
     }
 
     func didFinishScroll(to id: String) {
@@ -466,13 +358,13 @@ final class ConversationViewModel {
     /// rebuild it (a stored media ref) or it has a caption to forward as text;
     /// poll / system / revoked / locally-deleted never.
     func canForward(_ m: UIMessage) -> Bool {
-        if m.revokedAt != nil || m.locallyDeleted { return false }
+        if m.revokedAt != nil || m.locallyDeleted || m.viewOnceLocked { return false }
         switch m.body {
         case .text:
             return true
         case .media(_, let caption, _, _, _, _):
             if let c = caption, !c.isEmpty { return true }
-            return mediaRefJSON(for: m.id) != nil
+            return m.hasMediaReference
         case .poll, .location, .contact, .contacts, .system:
             return false
         }
@@ -513,73 +405,24 @@ final class ConversationViewModel {
             }
             let prefix = author.isEmpty ? "" : "\(author):\n"
             do {
-                let result: BridgeSendResult
-                var outKind = "text"
-                var outText: String?
-                var outCaption: String?
-                var outFileName: String?
-                var outRef: String?
+                let sender = try sender(to: chatJID)
+                let sent: MessageSender.Sent
                 switch m.body {
-                case .text(let t):
-                    let body = prefix + t
-                    let ephemeralSeconds = dstEphemeralSec(chatJID)
-                    result = try await Task.detached(priority: .userInitiated) {
-                        try bridge.forwardText(
-                            chatJID, text: body,
-                            ephemeralSeconds: ephemeralSeconds)
-                    }.value
-                    outText = body
+                case .text(let text):
+                    sent = try await sender.forwardText(prefix + text)
                 case .media(let kind, let caption, let fileName, _, _, _):
-                    if let ref = mediaRefJSON(for: m.id) {
-                        let cap = prefix + (caption ?? "")
-                        let ephemeralSeconds = dstEphemeralSec(chatJID)
-                        result = try await Task.detached(priority: .userInitiated) {
-                            try bridge.forwardMedia(
-                                chatJID, refJSON: ref, caption: cap,
-                                fileName: fileName ?? "",
-                                ephemeralSeconds: ephemeralSeconds)
-                        }.value
-                        outKind = kind
-                        outCaption = cap.isEmpty ? nil : cap
-                        outFileName = fileName
-                        outRef = ref
-                    } else if let c = caption, !c.isEmpty {
-                        let body = prefix + c
-                        let ephemeralSeconds = dstEphemeralSec(chatJID)
-                        result = try await Task.detached(priority: .userInitiated) {
-                            try bridge.forwardText(
-                                chatJID, text: body,
-                                ephemeralSeconds: ephemeralSeconds)
-                        }.value
-                        outText = body
+                    if let ref = await media.reference(for: m.id) {
+                        sent = try await sender.forwardMedia(kind: kind, ref: ref,
+                            caption: prefix + (caption ?? ""), fileName: fileName)
+                    } else if let caption, !caption.isEmpty {
+                        sent = try await sender.forwardText(prefix + caption)
                     } else {
                         continue
                     }
                 case .poll, .location, .contact, .contacts, .system:
                     continue
                 }
-                await persistForwarded(messageID: result.messageID, chatJID: chatJID,
-                                 timestamp: result.timestamp, kind: outKind, text: outText,
-                                 caption: outCaption, fileName: outFileName, refJSON: outRef)
-                // Forwarding into the chat we're viewing: append optimistically
-                // so it shows immediately (no echo updates our own sends).
-                if chatJID == self.chatJID {
-                    let body: UIMessage.Body = outKind == "text"
-                        ? .text(outText ?? "")
-                        : .media(kind: outKind, caption: outCaption,
-                                 fileName: outFileName, localPath: nil)
-                    var um = UIMessage(
-                        id: result.messageID, chatJID: self.chatJID,
-                        senderJID: client.ownJID, fromMe: true,
-                        timestamp: Date(timeIntervalSince1970: TimeInterval(result.timestamp)),
-                        body: body)
-                    um.isForwarded = true
-                    if !messageIDs.contains(um.id) {
-                        messages.append(um)
-                        messageIDs.insert(um.id)
-                        invalidateTimeline()
-                    }
-                }
+                present(sent)
             } catch {
                 let sys = UIMessage(
                     id: UUID().uuidString, chatJID: self.chatJID, senderJID: "system",
@@ -590,1153 +433,85 @@ final class ConversationViewModel {
                 invalidateTimeline()
             }
         }
-        // Refresh the destination's sidebar preview/timestamp from the
-        // freshly-persisted forwarded rows (it's a different chat than the
-        // one we're viewing, so no echo updates it otherwise).
         cancelForward()
     }
 
-    /// Persist a forwarded outgoing message under the destination chat so it
-    /// shows there (with the Forwarded tag) on switch / restart. Stores the
-    /// exact text/caption we sent (incl. the author header).
-    private func persistForwarded(messageID: String, chatJID: String, timestamp: Int64,
-                                  kind: String, text: String?, caption: String?,
-                                  fileName: String?, refJSON: String?) async {
-        var message = UIMessage(id: messageID, chatJID: chatJID, senderJID: client.ownJID,
-                                fromMe: true, timestamp: Date(timeIntervalSince1970: Double(timestamp)),
-                                body: kind == "text" ? .text(text ?? "") :
-                                    .media(kind: kind, caption: caption, fileName: fileName, localPath: nil))
-        message.isForwarded = true
-        await persistOutgoing(message, mediaRefJSON: refJSON)
-    }
-
-    /// Reads the persisted media ref JSON for a message id, if any.
-    private func mediaRefJSON(for id: String) -> String? {
-        guard let context else { return nil }
-        let d = FetchDescriptor<PersistedMessage>(predicate: #Predicate { $0.id == id })
-        return (try? context.fetch(d).first)?.mediaRefJSON
-    }
-
-    init(chatJID: String, client: WAClient, context: ModelContext? = nil, writer: MessageWriter? = nil) {
+    init(chatJID: String, client: WAClient, context: ModelContext? = nil, session: SessionViewModel? = nil) {
+        self.session = session
+        let writer = session?.messageWriter
         self.chatJID = chatJID
         self.client = client
         self.context = context
-        self.writer = writer
+        let reader = context.map { ConversationHistoryReader(chatJID: chatJID, container: $0.container, client: client) }
+        history = ConversationHistory(reader: reader, writer: writer)
+        media = ConversationMedia(reader: reader, cache: writer?.media)
+        self.messageIndex = writer?.index
+        history.recovery = session?.recovery
+        media.session = session
     }
 
-    deinit {
-        // Cancel the coalescing flush task so it doesn't sleep 50ms holding
-        // a stale [weak self] reference after the CVM is gone.
-        peerTypingClearTask?.cancel()
+    deinit { peerTypingClearTask?.cancel() }
+
+    func stopConversationWork() {
+        history.cancel()
+        media.cancel()
     }
-
-    /// First-paint cap. Large chats freeze SwiftUI's LazyVStack and diffing
-    /// machinery if all persisted rows are published at once.
-    static let historyLoadLimit = 60
-    /// Number of persisted rows mapped per upward pagination step.
-    static let historyPageSize = 200
-    /// F36: how many rows around the jump target to keep in the
-    /// visible messages array. Empirically 2500 is the upper bound
-    /// SwiftUI can scrollTo without a noticeable beachball.
-    static let jumpWindowSize = 2500
-
-    /// Message id to anchor the initial scroll position to. Set in
-    /// `loadHistory` based on the chat's persisted unread count: anchors
-    /// to the first unread message when there are unread messages,
-    /// otherwise to the latest (bottom).
-    private(set) var initialAnchorID: String?
-
-    @ObservationIgnored private var historyTask: Task<Void, Never>?
-    @ObservationIgnored private var historyLoadID: UUID?
-    @ObservationIgnored private var changesDuringHistory: [String: UIMessage] = [:]
-    @ObservationIgnored private var reactionsDuringHistory: [BridgeReaction] = []
-    @ObservationIgnored private var votesDuringHistory: [(id: String, voter: String, hashes: [String])] = []
-    @ObservationIgnored var beforeHistoryPresentation: @Sendable () async -> Void = {}
-
-    private func reportPersistenceError(_ error: Error) { transientError = error.localizedDescription }
-
-    func cancelHistoryLoad() {
-        historyTask?.cancel()
-        historyLoadID = nil
-        changesDuringHistory.removeAll()
-        reactionsDuringHistory.removeAll()
-        votesDuringHistory.removeAll()
-    }
-    func waitForHistoryLoad() async { await historyTask?.value }
 
     func loadHistory() {
-        guard let container = context?.container else { return }
-        let jid = chatJID
-        let limit = Self.historyLoadLimit
-        let client = self.client
-        // Closure captures the @MainActor-isolated WAClient instance.
-        // `resolveLIDToPN` / `resolvePNToLID` are nonisolated, so the
-        // canonicalize call is safe from any thread.
-        let canonicalize: @Sendable (String) -> String = { jid in
-            JIDNormalize.canonical(jid, client: client)
-        }
-        let prewarmJIDs: @Sendable ([String]) -> Void = { jids in
-            client.prewarmJIDMappings(jids)
-        }
         restoreDraftIfNeeded()
-        cancelHistoryLoad()
-        let loadID = UUID()
-        historyLoadID = loadID
-        let beforePresentation = beforeHistoryPresentation
-        let writer = self.writer
-        historyTask = Task.detached(priority: .userInitiated) { [weak self] in
-            do { try await writer?.prepareHistory(chatJID: jid) }
-            catch { await self?.reportPersistenceError(error); return }
-            guard !Task.isCancelled else { return }
-            let snapshot = Self.buildHistorySnapshot(
-                chatJID: jid,
-                container: container,
-                canonicalize: canonicalize,
-                prewarmJIDs: prewarmJIDs,
-                limit: limit)
-            guard !Task.isCancelled else { return }
-            await beforePresentation()
-            await self?.applyHistorySnapshot(snapshot, loadID: loadID)
+        history.load { [weak self] snapshot, changes in
+            self?.applyHistorySnapshot(snapshot, changes: changes)
+        } failed: { [weak self] error in
+            self?.transientError = error.localizedDescription
         }
     }
 
-    /// MainActor commit of a snapshot produced by
-    /// `buildHistorySnapshot`. One assignment per published collection.
-    ///
-    /// Race guard: messages committed by the session
-    /// while the background snapshot was building (~100ms+ on large
-    /// chats) get appended to `self.messages` first; an unconditional
-    /// replace would wipe them. Preserve any rows whose id is not in
-    /// the snapshot and append them in timestamp order — by definition
-    /// they are newer than the snapshot's fetch time, so they sort
-    /// after the snapshot's newest row.
-    @MainActor
-    private func applyHistorySnapshot(_ snap: ConversationHistorySnapshot, loadID: UUID) {
-        guard !Task.isCancelled, historyLoadID == loadID else { return }
-        defer {
-            historyLoadID = nil
-            changesDuringHistory.removeAll()
-            reactionsDuringHistory.removeAll()
-            votesDuringHistory.removeAll()
-        }
-        // Warm the thumbnail cache for the visible bottom window BEFORE
-        // assigning `self.messages` — once messages publish, the
-        // LazyVStack starts laying out and the first body eval of each
-        // image bubble runs `ThumbnailCache.shared.image(forPath:)`. If
-        // the cache is cold that returns nil and the bubble paints a
-        // placeholder; the async decode landings then flicker images in
-        // one by one. The snapshot carries pre-decoded NSImages
-        // (decode ran off-MainActor inside `buildHistorySnapshot`), so
-        // preheat is a pointer-store loop on main — microseconds, not
-        // the ~600-1200ms freeze the prior on-main decode caused (F10).
-        // Placing this AFTER the assignment would defeat the point.
-        ThumbnailCache.shared.preheat(snap.preheatThumbs)
-        // Same contract for video bubbles: pre-decoded NSImages from
-        // pre-existing SHA disk-cache PNGs land in the in-memory
-        // cache BEFORE the LazyVStack lays out, so VideoThumbnailView's
-        // first body eval hits the cache instead of returning nil →
-        // gray placeholder → single-frame flicker (F11).
-        ThumbnailCache.shared.preheatVideo(snap.preheatVideoThumbs)
-        // Avatar preheat — the highest-impact one. Every message row
-        // has an AvatarView; without this preheat the entire visible
-        // window flashes initials placeholders for one frame before
-        // the in-memory cache fills from disk. Decode ran off-MainActor
-        // in the snapshot builder (F12).
-        ThumbnailCache.shared.preheatAvatar(snap.preheatAvatars)
-        // F58: ingest per-sender push-names from loaded history so
-        // group senders resolve to a name instead of raw @lid prefix.
-        if let session = chatList?.session {
+    private func applyHistorySnapshot(_ snap: ConversationHistorySnapshot, changes: ConversationHistory.Changes) {
+        if let session {
             for (jid, name) in snap.pushNames {
-                session.ingestPushName(jid: jid, name: name)
+                session.directory.ingestPushName(jid: jid, name: name)
             }
         }
-        guard !Task.isCancelled else { return }
         let liveByID = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-            .merging(changesDuringHistory) { _, committed in committed }
+            .merging(changes.messages) { _, committed in committed }
         let snapIDs = Set(snap.messages.map(\.id))
-        self.messages = (snap.messages.map { liveByID[$0.id] ?? $0 }
+        messages = (snap.messages.map { liveByID[$0.id] ?? $0 }
             + messages.filter { !snapIDs.contains($0.id) })
             .sorted { ($0.timestamp, $0.id) < ($1.timestamp, $1.id) }
-        // Rebuild the dedupe Set after the wholesale assignment.
-        self.messageIDs = Set(self.messages.map(\.id))
-        self.olderHistoryCursor = snap.olderCursor
-        self.hasMoreStoredHistory = snap.hasMoreStoredHistory
-        self.olderUnavailable = false
-        self.receiptStatus.merge(snap.receiptStatus) { old, new in old.sortOrder >= new.sortOrder ? old : new }
-        self.reactionsBySender.merge(snap.reactionsBySender) { _, snapshot in snapshot }
-        self.pollVotes.merge(snap.pollVotes) { _, snapshot in snapshot }
-        // Replay updates against the loaded base so one new voter/reaction
-        // cannot discard unrelated participants from the snapshot.
-        historyLoadID = nil
-        for reaction in reactionsDuringHistory { applyReaction(reaction) }
-        for vote in votesDuringHistory { applyPollVote(pollMessageID: vote.id, voterJID: vote.voter, optionHashes: vote.hashes) }
-        self.localPaths.merge(snap.localPaths) { old, _ in old }
-        for message in messages where message.viewOnceLocked { localPaths.removeValue(forKey: message.id) }
-        self.downloadErrors.merge(snap.downloadErrors) { _, new in new }
-        self.initialAnchorID = snap.initialAnchorID
-        self.unreadInboundIDs.formUnion(snap.unreadInboundIDs)
-        // Kick downloads now that we're on MainActor (downloadTasks lives here).
-        for target in snap.downloadTargets {
-            if messages.first(where: { $0.id == target.id })?.viewOnceLocked == true { continue }
-            if self.downloadTasks[target.id] != nil { continue }
-            if self.localPaths[target.id] != nil { continue }
-            ensureDownloadFromHistory(
-                id: target.id, kind: target.kind, refJSON: target.refJSON)
-        }
-        // Whole-list replace + path / star hydration above invalidates
-        // the sectioned-timeline cache exactly once for the apply pass.
+        messageIDs = Set(messages.map(\.id))
+        receiptStatus.merge(snap.receiptStatus) { old, new in old.sortOrder >= new.sortOrder ? old : new }
+        reactionsBySender.merge(snap.reactionsBySender) { _, snapshot in snapshot }
+        pollVotes.merge(snap.pollVotes) { _, snapshot in snapshot }
+        // Replay against the loaded base to preserve unrelated participants.
+        for reaction in changes.reactions { applyReaction(reaction) }
+        for vote in changes.votes { applyPollVote(pollMessageID: vote.id, voterJID: vote.voter, optionHashes: vote.hashes) }
+        unreadInboundIDs.formUnion(snap.unreadInboundIDs)
+        media.apply(snap, visible: messages)
         invalidateTimeline()
-        // Auto-refetch expired (once per chat per session). The snapshot
-        // carries only the candidate ids + timestamps; we look up the
-        // anchor PersistedMessage on the main context for the existing
-        // helper's signature.
-        if !didAutoRefetchExpired,
-           let oldest = snap.expiredOnLoad.min(by: { $0.timestamp < $1.timestamp }) {
-            didAutoRefetchExpired = true
-            let anchorID = oldest.id
-            if let context,
-               let row = try? context.fetch(
-                FetchDescriptor<PersistedMessage>(
-                    predicate: #Predicate { $0.id == anchorID })).first {
-                // F70: cap auto-refetch to the most-recent 12 expired
-                // messages per chat-open. Previously every expired id in
-                // the visible window got a fresh download attempt after
-                // the requestOlderHistory anchor returned; each failure
-                // re-fired `requestMediaRetry` (phone IQ → banner blink
-                // → battery drain). User can still manually refetch the
-                // older expired entries via the per-row retry button.
-                let recent = snap.expiredOnLoad
-                    .sorted { $0.timestamp > $1.timestamp }
-                    .prefix(12)
-                    .map { $0.id }
-                autoRefetchExpiredBatch(anchor: row, allIDs: Array(recent))
-            }
-        }
-        let t = snap.timings
-        // Logger with .public privacy renders the values in
-        // Console.app — NSLog with format specifiers gets mangled
-        // into <private> by the unified-log redaction.
-        perfLog.log("loadHistory rows=\(t.rowCount, privacy: .public) scrub=\(t.scrubMs, format: .fixed(precision: 0), privacy: .public)ms fetch=\(t.fetchMs, format: .fixed(precision: 0), privacy: .public)ms map=\(t.mapMs, format: .fixed(precision: 0), privacy: .public)ms total=\(t.totalMs, format: .fixed(precision: 0), privacy: .public)ms")
     }
 
-    /// Builds the chat-history snapshot off MainActor against a fresh
-    /// background `ModelContext` bound to the shared container. All
-    /// SwiftData reads, reaction + poll hydration, and
-    /// per-row `fileExists` probes happen here; the produced value-type
-    /// snapshot is then committed in one shot by
-    /// `applyHistorySnapshot`.
-    nonisolated static func buildHistorySnapshot(
-        chatJID jid: String,
-        container: ModelContainer,
-        canonicalize: @Sendable (String) -> String,
-        prewarmJIDs: @Sendable ([String]) -> Void = { _ in },
-        limit: Int
-    ) -> ConversationHistorySnapshot {
-        let context = ModelContext(container)
-        let t0 = CFAbsoluteTimeGetCurrent()
-        let t1 = CFAbsoluteTimeGetCurrent()
-        var descriptor = FetchDescriptor<PersistedMessage>(
-            predicate: #Predicate { $0.chatJID == jid },
-            sortBy: [
-                SortDescriptor(\.timestamp, order: .reverse),
-                SortDescriptor(\.id, order: .reverse),
-            ])
-        let pageLimit = max(limit, 1)
-        descriptor.fetchLimit = pageLimit + 1
-        let fetchedRows = (try? context.fetch(descriptor)) ?? []
-        let hasMoreStoredHistory = fetchedRows.count > pageLimit
-        let recentRows = Array(fetchedRows.prefix(pageLimit))
-        let olderCursor = recentRows.last.map {
-            ConversationHistoryCursor(timestamp: $0.timestamp, messageID: $0.id)
-        }
-        let t2 = CFAbsoluteTimeGetCurrent()
-        let rows = recentRows.reversed().map { $0 }
-        // F122: system rows with a body (encryption-key change,
-        // disappearing-timer change) stay visible in the chat; only
-        // body-less carriers are dropped.
-        let displayable = rows.filter { p in
-            p.kind != "reaction" && p.kind != "protocol"
-                && (p.kind != "system" || !(p.text ?? "").isEmpty)
-        }
-        let messages: [UIMessage] = displayable.map { Self.uiMessage(from: $0) }
-        prewarmJIDs(Array(Set(messages.map {
-            JIDNormalize.bare($0.senderJID)
-        })))
-        // Hydrate persisted delivery status (fromMe only — receipts for
-        // inbound messages aren't shown).
-        var receiptStatus: [String: UIMessage.Status] = [:]
-        for p in displayable where p.fromMe {
-            switch p.deliveryStatus {
-            case "delivered": receiptStatus[p.id] = .delivered
-            case "played":    receiptStatus[p.id] = .played
-            case "read":      receiptStatus[p.id] = .read
-            default:          receiptStatus[p.id] = .sent
-            }
-        }
-
-        // F58: extract per-sender push-names so group senders resolve
-        // their display names instead of falling through to raw JID
-        // prefixes. Real-time messages already ingest push-names via
-        // ContentView's event stream, but historical loads (full-history
-        // sync, app restart) skip that path; the contactNames dict
-        // never got populated for senders the user hasn't saved.
-        var pushNames: [String: String] = [:]
-        for p in displayable where !p.fromMe {
-            if let push = p.senderPushName, !push.isEmpty {
-                pushNames[p.senderJID] = push
-            }
-        }
-
-        // Hydrate reactions for the loaded messages from PersistedReaction.
-        let ids = Set(displayable.map { $0.id })
-        let rxDescriptor = FetchDescriptor<PersistedReaction>(
-            predicate: #Predicate { ids.contains($0.targetMessageID) })
-        var reactionsBySender: [String: [String: String]] = [:]
-        if let rxRows = try? context.fetch(rxDescriptor) {
-            for r in rxRows {
-                var byHash = reactionsBySender[r.targetMessageID] ?? [:]
-                byHash[r.senderJID] = r.emoji
-                reactionsBySender[r.targetMessageID] = byHash
-            }
-        }
-
-        // Hydrate poll vote tallies. Only seed entries for polls in the
-        // current window — older polls re-hydrate when scrolled back in.
-        var pollVotes: [String: [String: Set<String>]] = [:]
-        let pollIDs = Set(displayable.filter { $0.kind == "poll" }.map { $0.id })
-        if !pollIDs.isEmpty {
-            let pvDescriptor = FetchDescriptor<PersistedPollVote>(
-                predicate: #Predicate { pollIDs.contains($0.pollMessageID) })
-            if let pvRows = try? context.fetch(pvDescriptor) {
-                for v in pvRows {
-                    guard let data = v.optionHashesJSON.data(using: .utf8),
-                          let hashes = try? JSONDecoder().decode([String].self, from: data)
-                    else { continue }
-                    var byHash = pollVotes[v.pollMessageID] ?? [:]
-                    for h in hashes {
-                        var set = byHash[h] ?? []
-                        set.insert(v.voterJID)
-                        byHash[h] = set
-                    }
-                    pollVotes[v.pollMessageID] = byHash
-                }
-            }
-        }
-
-        // Seed localPaths from any persisted media files; collect rows
-        // that need a download Task kicked once on MainActor. We don't
-        // touch `downloadTasks` here — it's MainActor-only — so the
-        // apply step re-checks before scheduling.
-        var localPaths: [String: String] = [:]
-        var downloadErrors: [String: String] = [:]
-        var downloadTargets: [ConversationHistorySnapshot.DownloadTarget] = []
-        var expiredOnLoad: [ConversationHistorySnapshot.ExpiredEntry] = []
-        let downloadable: Set<String> = ["image", "sticker", "video", "audio", "document"]
-        for p in rows {
-            if let path = p.mediaPath, FileManager.default.fileExists(atPath: path) {
-                localPaths[p.id] = path
-                continue
-            }
-            guard downloadable.contains(p.kind) else { continue }
-
-            // Fast path: probe the deterministic cache path before
-            // queueing a Task. Most chats reopen with everything
-            // already cached — avoids spawning hundreds of no-op
-            // download tasks that flood the actor.
-            if let cached = Self.cachedFilePath(
-                id: p.id, kind: p.kind, mediaFileName: p.mediaFileName) {
-                localPaths[p.id] = cached
-                continue
-            }
-            if p.mediaExpired {
-                // Server has aged this media out — bytes are gone.
-                // Skip re-attempts on every chat reload.
-                downloadErrors[p.id] = "media expired"
-                expiredOnLoad.append(.init(id: p.id, timestamp: p.timestamp))
-                continue
-            }
-
-            guard let refJSON = p.mediaRefJSON else {
-                // Persisted before mediaRefJSON column existed — no way to
-                // fetch. Surface so user isn't stuck on infinite spinner.
-                downloadErrors[p.id] = "no download info (re-pair to refresh)"
-                continue
-            }
-            downloadTargets.append(
-                .init(id: p.id, kind: p.kind, refJSON: refJSON))
-        }
-
-        // F69: cap auto-downloads per chat-open. Each download that
-        // fails fires a `requestMediaRetry` IQ that wakes the phone
-        // (banner blink + battery drain). Counter evidence showed
-        // ~30-50 retries per chat-open across the visible history
-        // window — a chat with 30 image bubbles auto-tried 30 down-
-        // loads, most failed (old media's server bytes are gone),
-        // each kicked a phone IQ. Cap the auto-download batch to
-        // the newest N media-bearing messages; older ones surface
-        // a "tap to load" state via downloadErrors, so the user can
-        // still fetch them on demand. `rows` is ascending so
-        // `suffix(...)` keeps the freshest.
-        let maxAutoDownloads = 12
-        if downloadTargets.count > maxAutoDownloads {
-            let trimmed = Array(downloadTargets.suffix(maxAutoDownloads))
-            let skipped = downloadTargets.dropLast(maxAutoDownloads)
-            for t in skipped {
-                downloadErrors[t.id] = "tap to load"
-            }
-            downloadTargets = trimmed
-        }
-
-        // Pick initial scroll anchor: if there are unread inbound
-        // messages, jump to the first one (so the user starts reading
-        // where they left off). Otherwise stick to the latest.
-        let pcDescriptor = FetchDescriptor<PersistedChat>(
-            predicate: #Predicate { $0.jid == jid })
-        let unread = (try? context.fetch(pcDescriptor))?.first?.unread ?? 0
-        var initialAnchorID: String?
-        var unreadInboundIDs: Set<String> = []
-        // F31: when unread exceeds what we loaded, anchor to the
-        // OLDEST loaded message so the user lands on the deepest
-        // unread we have instead of snapping to the bottom (which
-        // hid the entire offline backlog). "Load earlier messages"
-        // then digs further through the bounded stored-history pages.
-        if unread > 0 && !messages.isEmpty {
-            if unread <= messages.count {
-                let firstUnreadIdx = messages.count - unread
-                initialAnchorID = messages[firstUnreadIdx].id
-            } else {
-                initialAnchorID = messages.first?.id
-            }
-        } else {
-            initialAnchorID = messages.last?.id
-        }
-        // Seed the dwell-tracked unread set. We don't know exactly
-        // which message ids were unread on the phone, so we take
-        // the trailing `unread` inbound rows as the best guess —
-        // matches the first-unread scroll anchor above. When unread
-        // exceeds loaded messages, mark every loaded inbound as
-        // unread (we can't be more precise without older anchors).
-        if unread > 0 {
-            let inbound = messages.filter { !$0.fromMe }
-            let take = min(unread, inbound.count)
-            for m in inbound.suffix(take) {
-                unreadInboundIDs.insert(m.id)
-            }
-        }
-        // Preheat the in-memory thumbnail cache for the visible bottom
-        // window: the last ~30 image/sticker rows with on-disk media.
-        // Read raw file bytes AND run the ImageIO downsample here
-        // (off MainActor — `buildHistorySnapshot` is called from a
-        // `Task.detached` in `loadHistory`). The pre-decoded NSImage
-        // is then handed to MainActor's `applyHistorySnapshot` for a
-        // pointer-store into `ThumbnailCache` — no decode on main.
-        // Prior version carried raw `Data` and decoded inside
-        // `applyHistorySnapshot`, which paid 600-1200ms of MainActor
-        // CGImageSourceCreateThumbnailAtIndex per chat switch (F10).
-        // Caps: 30 files, 5 MB per file — bounds memory for
-        // pathological attachments.
-        var preheatThumbs: [String: PreheatImage] = [:]
-        // F81: trimmed image+video preheat budget 30 → 20. Cold ImageIO
-        // JPEG decode dominates the residual ~1-2s freeze on rarely-
-        // opened large groups (~127 main samples in
-        // AppleJPEGReadPlugin::decodeImageImp); typical visible window
-        // is ~10 rows, so 20 covers it with one chevron-down's worth of
-        // headroom while ~halving the cold-decode wall.
-        let preheatMaxCount = 20
-        let preheatPerFileCap = 5 * 1024 * 1024
-        var preheatRemaining = preheatMaxCount
-        // Iterate the persisted rows back-to-front: `displayable` is
-        // sorted oldest-first (mirrors `messages`), so the trailing
-        // entries are what `.defaultScrollAnchor(.bottom)` paints first.
-        for p in displayable.reversed() {
-            if preheatRemaining == 0 { break }
-            guard p.kind == "image" || p.kind == "sticker" else { continue }
-            guard let path = localPaths[p.id] else { continue }
-            let url = URL(fileURLWithPath: path)
-            // Skip oversize files: per-file cap protects against a
-            // forgotten 40 MB sticker pack dumping into RAM.
-            if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-               size > preheatPerFileCap { continue }
-            guard let data = try? Data(contentsOf: url) else { continue }
-            if data.count > preheatPerFileCap { continue }
-            guard let img = ThumbnailCache.decode(
-                data: data, maxPixel: ThumbnailCache.imageBubbleMaxPixelExternal)
-            else { continue }
-            preheatThumbs[path] = PreheatImage(img)
-            preheatRemaining -= 1
-        }
-        // Same preheat treatment for video bubbles: walk the last ~30
-        // video rows with on-disk media, look up the SHA disk-cache
-        // PNG path, read its bytes if present, decode off-MainActor.
-        // Skip rows whose PNG hasn't been generated yet — the cache's
-        // async miss path will fall through to AVAsset generation on
-        // first paint. Caps mirror the image branch: 30 entries, 5 MB
-        // per file. Keyed by the SOURCE video file path (NOT the SHA
-        // PNG path), since that's what VideoThumbnailView passes to
-        // `videoImage(forPath:)` at body time. The values are
-        // pre-decoded NSImages (F11).
-        var preheatVideoThumbs: [String: PreheatImage] = [:]
-        var preheatVideoRemaining = preheatMaxCount
-        for p in displayable.reversed() {
-            if preheatVideoRemaining == 0 { break }
-            guard p.kind == "video" else { continue }
-            guard let sourcePath = localPaths[p.id] else { continue }
-            let pngURL = VideoThumbnailView.cachePath(for: sourcePath)
-            guard FileManager.default.fileExists(atPath: pngURL.path) else { continue }
-            if let size = (try? pngURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-               size > preheatPerFileCap { continue }
-            guard let data = try? Data(contentsOf: pngURL) else { continue }
-            if data.count > preheatPerFileCap { continue }
-            guard let img = ThumbnailCache.decode(
-                data: data, maxPixel: ThumbnailCache.videoThumbMaxPixelExternal)
-            else { continue }
-            preheatVideoThumbs[sourcePath] = PreheatImage(img)
-            preheatVideoRemaining -= 1
-        }
-        // Avatar preheat: collect distinct sender canonical-JID cache
-        // keys from the last ~60 visible messages, read their on-disk
-        // avatar bytes, decode off-MainActor. Highest-impact preheat
-        // since EVERY message row has an AvatarView (F12). Caps
-        // mirror the image preheat — 60 entries, 5 MB per file —
-        // since most avatars are well under 100 KB anyway.
-        var preheatAvatars: [String: PreheatImage] = [:]
-        let avatarPreheatMaxCount = 60
-        var avatarPreheatRemaining = avatarPreheatMaxCount
-        // F80: dedupe on the BARE senderJID before invoking canonicalize.
-        // `canonicalize` → `JIDNormalize.canonical` → `client.resolveLIDToPN`
-        // hits the whatsmeow CGo bridge synchronously for every `@lid`
-        // sender (~100µs each). Old loop fired canonicalize per-message
-        // even though only ~60 unique senders ever cleared the canonical
-        // dedupe — a 2500-row group meant 2500 bridge crossings
-        // (~250ms) when the avatar-key dedupe only needed ~60. Walking
-        // raw-JID first short-circuits at the string-compare layer.
-        var seenSenderRaw: Set<String> = []
-        var seenAvatarKeys: Set<String> = []
-        for m in messages.reversed() {
-            if avatarPreheatRemaining == 0 { break }
-            if !seenSenderRaw.insert(m.senderJID).inserted { continue }
-            let key = canonicalize(m.senderJID)
-            if !seenAvatarKeys.insert(key).inserted { continue }
-            guard let url = AvatarCache.cachedURL(for: key),
-                  FileManager.default.fileExists(atPath: url.path)
-            else { continue }
-            if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-               size > preheatPerFileCap { continue }
-            guard let data = try? Data(contentsOf: url) else { continue }
-            if data.count > preheatPerFileCap { continue }
-            guard let img = ThumbnailCache.decode(
-                data: data, maxPixel: ThumbnailCache.avatarMaxPixelExternal)
-            else { continue }
-            preheatAvatars[key] = PreheatImage(img)
-            avatarPreheatRemaining -= 1
-        }
-        let t3 = CFAbsoluteTimeGetCurrent()
-        return ConversationHistorySnapshot(
-            messages: messages,
-            olderCursor: olderCursor,
-            hasMoreStoredHistory: hasMoreStoredHistory,
-            receiptStatus: receiptStatus,
-            reactionsBySender: reactionsBySender,
-            pollVotes: pollVotes,
-            localPaths: localPaths,
-            preheatThumbs: preheatThumbs,
-            preheatVideoThumbs: preheatVideoThumbs,
-            preheatAvatars: preheatAvatars,
-            initialAnchorID: initialAnchorID,
-            unreadInboundIDs: unreadInboundIDs,
-            downloadTargets: downloadTargets,
-            downloadErrors: downloadErrors,
-            expiredOnLoad: expiredOnLoad,
-            pushNames: pushNames,
-            timings: .init(
-                scrubMs: (t1 - t0) * 1000,
-                fetchMs: (t2 - t1) * 1000,
-                mapMs: (t3 - t2) * 1000,
-                totalMs: (t3 - t0) * 1000,
-                rowCount: messages.count))
-    }
-
-    /// Builds the paged-older snapshot off MainActor — like
-    /// `buildHistorySnapshot` but without reaction / poll-vote
-    /// hydration (those are already live on the main thread) and
-    /// without the scrub / sweep migrations (those ran on first open).
-    nonisolated static func buildEarlierSnapshot(
-        chatJID jid: String,
-        container: ModelContainer,
-        cursor: ConversationHistoryCursor,
-        prewarmJIDs: @Sendable ([String]) -> Void = { _ in },
-        limit: Int
-    ) -> ConversationEarlierSnapshot {
-        let context = ModelContext(container)
-        let cursorTimestamp = cursor.timestamp
-        let cursorID = cursor.messageID
-        var descriptor = FetchDescriptor<PersistedMessage>(
-            predicate: #Predicate {
-                $0.chatJID == jid
-                    && ($0.timestamp < cursorTimestamp
-                        || ($0.timestamp == cursorTimestamp && $0.id < cursorID))
-            },
-            sortBy: [
-                SortDescriptor(\.timestamp, order: .reverse),
-                SortDescriptor(\.id, order: .reverse),
-            ])
-        let pageLimit = max(limit, 1)
-        descriptor.fetchLimit = pageLimit + 1
-        guard let fetchedRows = try? context.fetch(descriptor) else {
-            return .init(messages: [], olderCursor: nil,
-                         hasMoreStoredHistory: false)
-        }
-        let hasMoreStoredHistory = fetchedRows.count > pageLimit
-        let pageRows = Array(fetchedRows.prefix(pageLimit))
-        let olderCursor = pageRows.last.map {
-            ConversationHistoryCursor(timestamp: $0.timestamp, messageID: $0.id)
-        }
-        let rows = pageRows.reversed().map { $0 }
-        let displayable = rows.filter { p in
-            p.kind != "reaction" && p.kind != "protocol"
-                && (p.kind != "system" || !(p.text ?? "").isEmpty)
-        }
-        let messages: [UIMessage] = displayable.map { Self.uiMessage(from: $0) }
-        prewarmJIDs(Array(Set(messages.map {
-            JIDNormalize.bare($0.senderJID)
-        })))
-        return .init(messages: messages, olderCursor: olderCursor,
-                     hasMoreStoredHistory: hasMoreStoredHistory)
-    }
-
-    /// Probes the deterministic MediaCache path for a row without
-    /// touching MainActor state — used by the snapshot builder to skip
-    /// download Task spawning when the file is already on disk.
-    nonisolated static func cachedFilePath(
-        id: String, kind: String, mediaFileName: String?
-    ) -> String? {
-        let fm = FileManager.default
-        let base: URL
-        do {
-            let caches = try fm.url(for: .cachesDirectory, in: .userDomainMask,
-                                    appropriateFor: nil, create: false)
-            base = caches.appendingPathComponent("yawac-media", isDirectory: true)
-        } catch { return nil }
-        var candidates: [String] = []
-        if kind == "document", let fn = mediaFileName {
-            let e = (fn as NSString).pathExtension.lowercased()
-            if !e.isEmpty { candidates.append(e) }
-        }
-        switch kind {
-        case "image":    candidates.append(contentsOf: ["jpg", "png", "webp", "gif"])
-        case "video":    candidates.append(contentsOf: ["mp4", "mov", "webm"])
-        case "audio":    candidates.append(contentsOf: ["ogg", "mp3", "m4a", "opus", "wav"])
-        case "sticker":  candidates.append("webp")
-        case "document": candidates.append(contentsOf: ["pdf", "bin"])
-        default:         candidates.append("bin")
-        }
-        for ext in candidates {
-            let path = base.appendingPathComponent("\(id).\(ext)").path
-            if fm.fileExists(atPath: path) { return path }
-        }
-        return nil
-    }
-
-    /// Re-requests the recent slice of this chat from the primary phone so
-    /// the response's WebMessageInfo.pollUpdates field carries the current
-    /// vote tallies. Used for polls created during this companion's
-    /// connected window — those polls had empty pollUpdates when first
-    /// observed (no votes yet), and live PollUpdate events for them are
-    /// only delivered if the voter happens to fan votes to this device.
-    /// On-demand HistorySync requested at the chat's newest message gives
-    /// the phone a chance to bundle all current votes into the response.
-    func refreshPollTallies() {
-        guard !refreshingPolls, let container = context?.container else { return }
-        refreshingPolls = true
-        let jid = chatJID
-        Task { @MainActor [weak self] in
-            // Anchor at the newest message in the chat — server returns up to
-            // ~50 messages older than the anchor, which includes recent polls.
-            // Fetch on a detached bg ModelContext so the main thread stays
-            // free while SQLite resolves the index lookup.
-            let anchor = await Task.detached(priority: .userInitiated) {
-                () -> (id: String, senderJID: String, fromMe: Bool, ts: Int64)? in
-                let bgCtx = ModelContext(container)
-                var descriptor = FetchDescriptor<PersistedMessage>(
-                    predicate: #Predicate { $0.chatJID == jid },
-                    sortBy: [SortDescriptor(\.timestamp, order: .reverse)])
-                descriptor.fetchLimit = 1
-                guard let row = (try? bgCtx.fetch(descriptor))?.first else {
-                    return nil
-                }
-                return (row.id, row.senderJID, row.fromMe,
-                        Int64(row.timestamp.timeIntervalSince1970))
-            }.value
+    func loadOlder(allowPhone: Bool) {
+        history.loadOlder(allowPhone: allowPhone) { [weak self] rows in
+            guard let self else { return false }
+            let new = rows.filter { !self.messageIDs.contains($0.id) }
+            guard !new.isEmpty else { return false }
+            // A quote jump may already have inserted a row from this page.
+            let overlaps = messages.first.map { first in
+                new.contains { ($0.timestamp, $0.id) > (first.timestamp, first.id) }
+            } ?? false
+            messages.insert(contentsOf: new, at: 0)
+            if overlaps { messages.sort { ($0.timestamp, $0.id) < ($1.timestamp, $1.id) } }
+            messageIDs.formUnion(new.map(\.id))
+            invalidateTimeline()
+            return true
+        } failed: { [weak self] error in
             guard let self else { return }
-            guard let anchor else {
-                self.refreshingPolls = false
-                return
-            }
-            defer { self.refreshingPolls = false }
-            try? self.client.requestOlderHistory(
-                chatJID: self.chatJID,
-                oldestMsgID: anchor.id,
-                oldestSenderJID: anchor.senderJID,
-                oldestFromMe: anchor.fromMe,
-                oldestTimestampSec: anchor.ts,
-                count: 50)
-            // PollVote events from the response stream into pollVotes via
-            // ConversationView's .pollVote subscriber — no further work
-            // here. Give the response a few seconds to arrive before
-            // clearing the spinner.
-            try? await Task.sleep(for: .seconds(5))
-        }
-    }
-
-    /// Asks the phone for ~50 messages older than the oldest one we currently
-    /// have loaded for this chat. The phone's reply arrives as a normal
-    /// HistorySync event; messages persist via the existing ChatList path,
-    /// then we fetch one cursor page. Stored pages are always consumed first.
-    func requestOlderHistory() {
-        if hasMoreStoredHistory {
-            loadMoreStoredHistory()
-            return
-        }
-        guard !loadingOlder, !olderUnavailable,
-              let container = context?.container else { return }
-        loadingOlder = true
-        let jid = chatJID
-        let bridge = client
-        Task { @MainActor [weak self] in
-            // Find oldest persisted message for this chat (not just
-            // in-memory, since the in-memory cap is 500). Fetch on a
-            // detached bg ModelContext so the main thread isn't blocked
-            // while SQLite resolves the chatJID/timestamp index.
-            let anchor = await Task.detached(priority: .userInitiated) {
-                () -> (id: String, senderJID: String, fromMe: Bool, ts: Int64)? in
-                let bgCtx = ModelContext(container)
-                var descriptor = FetchDescriptor<PersistedMessage>(
-                    predicate: #Predicate { $0.chatJID == jid },
-                    sortBy: [SortDescriptor(\.timestamp, order: .forward)])
-                descriptor.fetchLimit = 1
-                guard let row = (try? bgCtx.fetch(descriptor))?.first else {
-                    return nil
-                }
-                return (row.id, row.senderJID, row.fromMe,
-                        Int64(row.timestamp.timeIntervalSince1970))
-            }.value
-            guard let self else { return }
-            guard let anchor else {
-                self.loadingOlder = false
-                return
-            }
-            defer { self.loadingOlder = false }
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    try bridge.requestOlderHistory(
-                        chatJID: jid,
-                        oldestMsgID: anchor.id,
-                        oldestSenderJID: anchor.senderJID,
-                        oldestFromMe: anchor.fromMe,
-                        oldestTimestampSec: anchor.ts,
-                        count: 50)
-                }.value
-                // After ~5 s, if no new rows landed, mark unavailable so the
-                // user isn't given an indefinite "Loading…" UI.
-                try? await Task.sleep(for: .seconds(5))
-                let added = await self.loadEarlierPage()
-                if added == 0 {
-                    self.olderUnavailable = true
-                }
-            } catch {
-                let sys = UIMessage(
-                    id: UUID().uuidString,
-                    chatJID: self.chatJID,
-                    senderJID: "system",
-                    fromMe: false,
-                    timestamp: .now,
-                    body: .system("history request failed: \(error.localizedDescription)"))
-                self.messages.insert(sys, at: 0)
-                self.messageIDs.insert(sys.id)
-                self.invalidateTimeline()
-            }
-        }
-    }
-
-    /// Starts one local keyset-pagination step. The top-of-list affordance
-    /// calls this on appearance and also remains clickable as a fallback.
-    func loadMoreStoredHistory() {
-        guard !loadingOlder, hasMoreStoredHistory,
-              olderHistoryCursor != nil else { return }
-        loadingOlder = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.loadingOlder = false }
-            _ = await self.loadEarlierPage()
-        }
-    }
-
-    /// Fetches and prepends only rows older than the current stable cursor.
-    /// Unlike the previous growing-fetchLimit implementation, page N does
-    /// not re-map pages 0...(N-1), keeping fetch, mapping, and SwiftUI diff
-    /// work bounded by `historyPageSize`.
-    @discardableResult
-    private func loadEarlierPage() async -> Int {
-        let jid = chatJID
-        guard let container = context?.container else { return 0 }
-        let bridge = client
-        var addedCount = 0
-        var attempts = 0
-
-        // Empty carrier-only pages should advance the cursor rather than
-        // leaving the top sentinel stuck. Cap the loop to keep one UI action
-        // bounded even on a legacy store with many protocol rows.
-        while attempts < 4, let cursor = olderHistoryCursor {
-            attempts += 1
-            let snapshot = await Task.detached(priority: .userInitiated) {
-                Self.buildEarlierSnapshot(
-                    chatJID: jid, container: container, cursor: cursor,
-                    prewarmJIDs: { bridge.prewarmJIDMappings($0) },
-                    limit: Self.historyPageSize)
-            }.value
-
-            if let nextCursor = snapshot.olderCursor {
-                olderHistoryCursor = nextCursor
-            }
-            hasMoreStoredHistory = snapshot.hasMoreStoredHistory
-
-            let newMessages = snapshot.messages.filter {
-                !messageIDs.contains($0.id)
-            }
-            if !newMessages.isEmpty {
-                messages.insert(contentsOf: newMessages, at: 0)
-                messageIDs.formUnion(newMessages.map(\.id))
-                addedCount += newMessages.count
-                olderUnavailable = false
-                break
-            }
-            if !hasMoreStoredHistory { break }
-        }
-        if addedCount > 0 { invalidateTimeline() }
-        return addedCount
-    }
-
-    func retryDownload(messageID: String, kind: String, refJSON: String) {
-        downloadErrors[messageID] = nil
-        downloadTasks[messageID]?.cancel()
-        downloadTasks[messageID] = nil
-        // User-tap retry clears the once-per-session MediaRetry guard so the
-        // phone can be re-asked. Also unlatch the persisted media-expired
-        // flag — the user explicitly asked us to try again, and if we
-        // first backfill via history-sync the primary device may have
-        // returned fresh keys.
-        retriesRequested.remove(messageID)
-        clearMediaExpiredFlag(messageID)
-        ensureDownloadFromHistory(id: messageID, kind: kind, refJSON: refJSON)
-    }
-
-    /// Triggered when the user hits the retry affordance on a bubble we
-    /// previously marked `mediaExpired`. Issues an on-demand history-sync
-    /// request anchored at the failing message's timestamp so the
-    /// primary device gets a chance to re-upload the bytes with a fresh
-    /// MediaKey. After ~10s we re-attempt the download.
-    func refetchExpiredMedia(messageID: String) {
-        guard let context else { return }
-        let descriptor = FetchDescriptor<PersistedMessage>(predicate: #Predicate { $0.id == messageID })
-        guard let row = try? context.fetch(descriptor).first else { return }
-        let kind = row.kind
-        clearMediaExpiredFlag(messageID)
-        downloadErrors[messageID] = "asking phone to re-upload…"
-        let chat = chatJID
-        let senderJID = row.senderJID
-        let fromMe = row.fromMe
-        let ts = Int64(row.timestamp.timeIntervalSince1970)
-        let client = self.client
-        Task { [weak self] in
-            do {
-                try client.requestOlderHistory(
-                    chatJID: chat,
-                    oldestMsgID: messageID,
-                    oldestSenderJID: senderJID,
-                    oldestFromMe: fromMe,
-                    oldestTimestampSec: ts,
-                    count: 50)
-            } catch {
-                await MainActor.run {
-                    self?.downloadErrors[messageID] = "backfill failed: \(error.localizedDescription)"
-                }
-                return
-            }
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
-            await MainActor.run {
-                guard let self else { return }
-                // Re-read row in case applyHistorySync persisted a fresher
-                // refJSON in the meantime.
-                let d = FetchDescriptor<PersistedMessage>(predicate: #Predicate { $0.id == messageID })
-                if let fresh = try? self.context?.fetch(d).first,
-                   let ref = fresh.mediaRefJSON {
-                    self.retriesRequested.remove(messageID)
-                    self.ensureDownloadFromHistory(id: messageID, kind: kind, refJSON: ref)
-                }
-            }
-        }
-    }
-
-    /// Fires once per chat session when at least one media row is
-    /// already flagged `mediaExpired`. Issues a single backfill
-    /// request anchored at the oldest expired message — the primary
-    /// device's response covers ~50 messages around that timestamp,
-    /// so we typically refresh refs for many expired media in one
-    /// shot. After waiting for the HistorySync to land we clear the
-    /// expired flag on each candidate and re-attempt the download.
-    private func autoRefetchExpiredBatch(anchor: PersistedMessage, allIDs: [String]) {
-        let chat = chatJID
-        let senderJID = anchor.senderJID
-        let fromMe = anchor.fromMe
-        let anchorID = anchor.id
-        let ts = Int64(anchor.timestamp.timeIntervalSince1970)
-        let client = self.client
-        Task { [weak self] in
-            do {
-                try client.requestOlderHistory(
-                    chatJID: chat,
-                    oldestMsgID: anchorID,
-                    oldestSenderJID: senderJID,
-                    oldestFromMe: fromMe,
-                    oldestTimestampSec: ts,
-                    count: 50)
-            } catch {
-                // Best-effort; don't surface — manual Refetch stays available.
-                return
-            }
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
-            await MainActor.run {
-                guard let self else { return }
-                for id in allIDs {
-                    self.clearMediaExpiredFlag(id)
-                    self.retriesRequested.remove(id)
-                    let d = FetchDescriptor<PersistedMessage>(predicate: #Predicate { $0.id == id })
-                    if let row = try? self.context?.fetch(d).first,
-                       let ref = row.mediaRefJSON {
-                        self.downloadErrors[id] = nil
-                        self.ensureDownloadFromHistory(id: id, kind: row.kind, refJSON: ref)
-                    }
-                }
-            }
-        }
-    }
-
-    private func clearMediaExpiredFlag(_ id: String) {
-        Task { await commit(.mutation(.mediaExpired(id: id, expired: false))) }
-    }
-
-    func retryHandler(for message: UIMessage) -> (() -> Void)? {
-        guard case .media(let kind, _, _, _, _, _) = message.body else { return nil }
-        guard let context else { return nil }
-        let id = message.id
-        let descriptor = FetchDescriptor<PersistedMessage>(
-            predicate: #Predicate { $0.id == id })
-        guard let row = try? context.fetch(descriptor).first else { return nil }
-        // When the row is already marked expired, retry chains through the
-        // history-sync re-upload request first. Otherwise hit the normal
-        // download path directly.
-        if row.mediaExpired {
-            return { [weak self] in
-                self?.refetchExpiredMedia(messageID: id)
-            }
-        }
-        guard let refJSON = row.mediaRefJSON else { return nil }
-        return { [weak self] in
-            self?.retryDownload(messageID: id, kind: kind, refJSON: refJSON)
-        }
-    }
-
-    private func ensureDownload(for message: BridgeMessage) {
-        guard messages.first(where: { $0.id == message.id })?.viewOnceLocked != true else { return }
-        guard let media = message.media, let ref = media.ref else { return }
-        let kind = message.kind
-        let allowedKinds: Set<String> = ["image", "sticker", "video", "audio", "document"]
-        guard allowedKinds.contains(kind),
-              localPaths[message.id] == nil,
-              downloadTasks[message.id] == nil else { return }
-
-        // Size cap: 100 MB. Larger files surface as an error with a Retry
-        // button that bypasses the cap (user opt-in).
-        let maxBytes: Int64 = 100 * 1024 * 1024
-        if let size = media.sizeBytes, size > 0, size > maxBytes {
-            let mb = Double(size) / (1024.0 * 1024.0)
-            downloadErrors[message.id] = String(format: "Too large (%.1f MB)", mb)
-            return
-        }
-
-        guard let refJSON = ref.json else { return }
-        ensureDownloadFromHistory(id: message.id, kind: kind, refJSON: refJSON)
-    }
-
-    /// Picks a sensible on-disk extension so macOS opens the file with the
-    /// correct app. Documents use the original filename's extension when
-    /// available, falling back to a mime-derived one or `.bin`.
-    private func extensionFor(kind: String, refJSON: String, messageID: String) -> String {
-        switch kind {
-        case "image":   return mimeExt(refJSON: refJSON, fallback: "jpg", prefix: "image/")
-        case "video":   return mimeExt(refJSON: refJSON, fallback: "mp4", prefix: "video/")
-        case "audio":   return mimeExt(refJSON: refJSON, fallback: "ogg", prefix: "audio/")
-        case "sticker": return "webp"
-        case "document":
-            if let context, let row = try? context.fetch(
-                FetchDescriptor<PersistedMessage>(predicate: #Predicate { $0.id == messageID })
-            ).first {
-                if let fn = row.mediaFileName, !fn.isEmpty {
-                    let e = (fn as NSString).pathExtension
-                    if !e.isEmpty { return e.lowercased() }
-                }
-            }
-            return mimeExt(refJSON: refJSON, fallback: "bin", prefix: "")
-        default:
-            return "bin"
-        }
-    }
-
-    private func mimeExt(refJSON: String, fallback: String, prefix: String) -> String {
-        guard let data = refJSON.data(using: .utf8),
-              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let mime = dict["mimetype"] as? String,
-              !mime.isEmpty else { return fallback }
-        switch mime.lowercased() {
-        case "image/jpeg":  return "jpg"
-        case "image/png":   return "png"
-        case "image/gif":   return "gif"
-        case "image/webp":  return "webp"
-        case "video/mp4":   return "mp4"
-        case "video/quicktime": return "mov"
-        case "video/webm":  return "webm"
-        case "audio/mpeg":  return "mp3"
-        case "audio/ogg":   return "ogg"
-        case "audio/mp4":   return "m4a"
-        case "audio/wav":   return "wav"
-        case "audio/ogg; codecs=opus": return "opus"
-        case "application/pdf":  return "pdf"
-        case "application/zip":  return "zip"
-        case "application/msword": return "doc"
-        case "application/vnd.openxmlformats-officedocument.wordprocessingml.document": return "docx"
-        case "application/vnd.ms-excel": return "xls"
-        case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": return "xlsx"
-        case "text/plain":  return "txt"
-        default:
-            // Use the subtype as a last resort (e.g. "application/foo" → "foo").
-            if let slash = mime.firstIndex(of: "/") {
-                let sub = mime[mime.index(after: slash)...]
-                let cleaned = sub.split(separator: ";").first.map(String.init) ?? String(sub)
-                if !cleaned.isEmpty { return cleaned }
-            }
-            return fallback
-        }
-    }
-
-    private func ensureDownloadFromHistory(id: String, kind: String, refJSON: String) {
-        let ext = extensionFor(kind: kind, refJSON: refJSON, messageID: id)
-        let client = self.client
-        downloadTasks[id] = Task { @MainActor [weak self] in
-            let result = await MediaCache.shared.ensure(
-                messageID: id, ext: ext, refJSON: refJSON, using: client)
-            if let self {
-                switch result {
-                case .file(let url):
-                    guard await self.commit(.mutation(.mediaPath(id: id, path: url.path))) else { return }
-                    if self.messages.first(where: { $0.id == id })?.viewOnceLocked == true { return }
-                    self.localPaths[id] = url.path
-                    self.invalidateTimeline()
-                    self.downloadErrors[id] = nil
-                case .failed(let reason):
-                    self.downloadErrors[id] = reason
-                    // First failure → ask phone to re-upload. Second
-                    // failure (i.e. we already requested retry once and
-                    // it still mismatches) → the bytes are gone for good
-                    // on the server side. Mark expired so we stop trying.
-                    if self.retriesRequested.contains(id),
-                       self.looksLikeExpiredError(reason) {
-                        self.markMediaExpired(id, reason: reason)
-                    } else {
-                        self.tryRequestMediaRetry(messageID: id, reason: reason)
-                    }
-                case .missingRef:
-                    self.downloadErrors[id] = "no ref"
-                }
-            }
-            self?.downloadTasks[id] = nil
-        }
-    }
-
-    // Retry-path failures: phone responded but our MediaKey can't
-    // decrypt the notification, or phone said no.
-    private static let expiredErrorMarkers: Set<String> = [
-        "plaintext sha mismatch",
-        "hash of media ciphertext",
-        "status code 410",
-        "status code 404",
-        "failed to decrypt notification",
-        "message authentication failed",
-        "phone retry returned no path",
-    ]
-
-    private func looksLikeExpiredError(_ reason: String) -> Bool {
-        let r = reason.lowercased()
-        return Self.expiredErrorMarkers.contains(where: { r.contains($0) })
-    }
-
-    private func markMediaExpired(_ id: String, reason: String) {
-        downloadErrors[id] = "media expired"
-        Task { await commit(.mutation(.mediaExpired(id: id, expired: true))) }
-    }
-
-    private func tryRequestMediaRetry(messageID: String, reason: String) {
-        guard !retriesRequested.contains(messageID) else { return }
-        // F67: session-wide dedupe — `retriesRequested` is per-CVM and
-        // got reset on every chat-switch, so the same broken message
-        // re-issued a `requestMediaRetry` IQ each time the user
-        // re-opened its chat. Each IQ wakes the phone (banner blink +
-        // battery drain). Session set keeps the dedupe alive across
-        // CVM lifetimes for the process.
-        let session = chatList?.session
-        if let s = session, s.mediaRetryAttempted.contains(messageID) { return }
-        let lower = reason.lowercased()
-        let triggers = ["403", "404", "410",
-                        "hash of media ciphertext",
-                        "plaintext sha mismatch",
-                        "sha mismatch"]
-        guard triggers.contains(where: { lower.contains($0) }) else { return }
-        guard let context else { return }
-        let descriptor = FetchDescriptor<PersistedMessage>(predicate: #Predicate { $0.id == messageID })
-        guard let row = try? context.fetch(descriptor).first,
-              let refJSON = row.mediaRefJSON else { return }
-        retriesRequested.insert(messageID)
-        session?.mediaRetryAttempted.insert(messageID)
-        do {
-            try client.requestMediaRetry(
-                chatJID: row.chatJID,
-                senderJID: row.fromMe ? row.chatJID : row.senderJID,
-                msgID: messageID,
-                fromMe: row.fromMe,
-                refJSON: refJSON)
-            downloadErrors[messageID] = "asking phone to re-upload…"
-        } catch {
-            downloadErrors[messageID] = "retry request failed: \(error.localizedDescription)"
-        }
-    }
-
-    func applyMediaRetry(messageID: String, ok: Bool, newDirectPath: String?, error: String?) {
-        guard ok, let container = context?.container else {
-            downloadErrors[messageID] = "media expired"
-            return
-        }
-        // The session committed the new reference before publishing this event.
-        Task { [weak self] in
-            let snapshot: (String, String)? = await Task.detached {
-                let context = ModelContext(container)
-                guard let row = try? context.fetch(FetchDescriptor<PersistedMessage>(
-                    predicate: #Predicate { $0.id == messageID })).first,
-                      !row.viewOnceLocked, let ref = row.mediaRefJSON else { return nil }
-                return (row.kind, ref)
-            }.value
-            guard let self, let (kind, ref) = snapshot else { return }
-            downloadErrors[messageID] = nil
-            downloadTasks[messageID]?.cancel()
-            ensureDownloadFromHistory(id: messageID, kind: kind, refJSON: ref)
+            let message = UIMessage(id: UUID().uuidString, chatJID: chatJID, senderJID: "system",
+                                    fromMe: false, timestamp: .now,
+                                    body: .system("history request failed: \(error.localizedDescription)"))
+            messages.insert(message, at: 0)
+            messageIDs.insert(message.id)
+            invalidateTimeline()
         }
     }
 
@@ -1755,87 +530,26 @@ final class ConversationViewModel {
         let replyTo = replyTarget
         replyTarget = nil
 
-        // F51: optimistic send. Paint the outgoing bubble immediately with
-        // a temporary local ID; dispatch the CGo bridge call off MainActor;
-        // when it returns, REPLACE the temp row with one keyed by the real
-        // bridge-assigned messageID so future receipts route correctly.
-        // The previous path ran the synchronous bridge call inline on
-        // MainActor, which blocked the runloop ~50-200ms — the composer
-        // text stayed visible (still selected) until the bridge returned,
-        // then the bubble suddenly appeared.
-        let tempID = "local:" + UUID().uuidString
-        var optimistic = UIMessage(
-            id: tempID,
-            chatJID: chatJID,
-            senderJID: "me",
-            fromMe: true,
-            timestamp: .now,
-            body: .text(body))
-        if let q = replyTo {
-            optimistic.quotedMessageID = q.id
-            optimistic.quotedSenderJID = q.senderJID
-            optimistic.quotedFromMe = q.fromMe
-            optimistic.quotedKind = Self.quotedKind(of: q)
-            optimistic.quotedTextSnippet = Self.quotedSnippet(of: q)
+        let quote = replyTo.map {
+            BridgeMessage.Quoted(messageID: $0.id, senderJID: $0.senderJID, fromMe: $0.fromMe,
+                                 kind: Self.quotedKind(of: $0), snippet: Self.quotedSnippet(of: $0))
         }
+        let tempID = "local:" + UUID().uuidString
+        let optimistic = UIMessage(id: tempID, chatJID: chatJID, senderJID: "me", fromMe: true,
+                                   timestamp: .now, body: .text(body), quotedMessageID: quote?.messageID,
+                                   quotedSenderJID: quote?.senderJID, quotedFromMe: quote?.fromMe ?? false,
+                                   quotedTextSnippet: quote?.snippet, quotedKind: quote?.kind)
         messages.append(optimistic)
         messageIDs.insert(tempID)
         invalidateTimeline()
         receiptStatus[tempID] = .sent
 
-        let client = self.client
-        let cjid = chatJID
-        let eph = ephemeralExpirationSeconds
-        // Precompute MainActor-isolated quote-field helpers before the
-        // detached task so the closure stays nonisolated.
-        let quotedKindStr = replyTo.map { Self.quotedKind(of: $0) }
-        let quotedSnippetStr = replyTo.map { Self.quotedSnippet(of: $0) }
-
         do {
-            let res: BridgeSendResult = try await Task.detached(
-                priority: .userInitiated
-            ) { () -> BridgeSendResult in
-                if let q = replyTo {
-                    return try client.sendTextReply(
-                        cjid, body,
-                        quotedID: q.id,
-                        quotedSenderJID: q.senderJID,
-                        quotedFromMe: q.fromMe,
-                        quotedKind: quotedKindStr ?? "",
-                        quotedSnippet: quotedSnippetStr ?? "",
-                        mentionedJIDs: mentionedJIDs,
-                        ephemeralSeconds: eph)
-                }
-                return try client.sendText(
-                    cjid, body,
-                    mentionedJIDs: mentionedJIDs,
-                    ephemeralSeconds: eph)
-            }.value
-            var real = UIMessage(
-                id: res.messageID,
-                chatJID: chatJID,
-                senderJID: "me",
-                fromMe: true,
-                timestamp: Date(timeIntervalSince1970: TimeInterval(res.timestamp)),
-                body: .text(body))
-            if let q = replyTo {
-                real.quotedMessageID = q.id
-                real.quotedSenderJID = q.senderJID
-                real.quotedFromMe = q.fromMe
-                real.quotedKind = Self.quotedKind(of: q)
-                real.quotedTextSnippet = Self.quotedSnippet(of: q)
-            }
-            if let idx = messages.firstIndex(where: { $0.id == tempID }) {
-                messages[idx] = real
-            } else {
-                messages.append(real)
-            }
+            let sent = try await sender().text(body, mentions: mentionedJIDs, quote: quote)
+            messages.removeAll { $0.id == tempID }
             messageIDs.remove(tempID)
-            messageIDs.insert(real.id)
             receiptStatus[tempID] = nil
-            receiptStatus[real.id] = .sent
-            invalidateTimeline()
-            await persistOutgoing(real)
+            present(sent)
         } catch {
             // Roll back optimistic append; restore composer state.
             messages.removeAll { $0.id == tempID }
@@ -1849,30 +563,46 @@ final class ConversationViewModel {
         }
     }
 
-    func applyCommitted(_ rows: [UIMessage], incoming: [BridgeMessage]) {
-        guard rows.contains(where: { $0.chatJID == chatJID }) else { return }
-        if historyLoadID != nil {
-            for row in rows where row.chatJID == chatJID { changesDuringHistory[row.id] = row }
+    func applyCommitted(_ commit: MessageWriter.Commit) {
+        if commit.deletedChats[chatJID] != nil {
+            history.cancel()
+            messages.removeAll()
+            messageIDs.removeAll()
+            unreadInboundIDs.removeAll()
+            receiptStatus.removeAll()
+            reactionsBySender.removeAll()
+            pollVotes.removeAll()
+            media.reset()
+            invalidateTimeline()
+            return
         }
+        for reaction in commit.reactions { applyReaction(reaction) }
+        for vote in commit.votes where vote.chat == chatJID {
+            applyPollVote(pollMessageID: vote.message, voterJID: vote.voter, optionHashes: vote.hashes)
+        }
+        if let delivery = commit.deliveryByChat[chatJID] {
+            receiptStatus.merge(delivery) { _, committed in committed }
+        }
+        let rows = commit.changed.filter { $0.chatJID == chatJID }
+        guard !rows.isEmpty else { return }
+        let incoming = commit.received.filter { $0.canonicalChatJID == chatJID }
+        history.record(rows)
         if let container = context?.container { context = ModelContext(container) }
         let incomingIDs = Set(incoming.map(\.id))
         var positions = Dictionary(messages.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
         var working = messages
-        for row in rows where row.chatJID == chatJID {
+        for row in rows {
             if let position = positions[row.id] { working[position] = row }
             else if incomingIDs.contains(row.id) {
                 positions[row.id] = working.count
                 working.append(row)
-                if !row.fromMe { unreadInboundIDs.insert(row.id) }
+                if !row.fromMe && !row.locallyDeleted && row.revokedAt == nil { unreadInboundIDs.insert(row.id) }
             }
-            if row.viewOnceLocked { localPaths.removeValue(forKey: row.id) }
         }
         messages = working.sorted { ($0.timestamp, $0.id) < ($1.timestamp, $1.id) }
         messageIDs = Set(messages.map(\.id))
         invalidateTimeline()
-        for message in incoming where JIDNormalize.canonical(message.chatJID, client: client) == chatJID {
-            ensureDownload(for: message)
-        }
+        media.apply(rows: rows, incoming: incoming, retries: commit.mediaRetries)
     }
 
     /// Called once a MessageRow has been in the viewport for the
@@ -1938,48 +668,7 @@ final class ConversationViewModel {
 
     func sendVoiceNote(_ result: VoiceRecorder.Result) async {
         do {
-            let client = self.client
-            let chatJID = self.chatJID
-            let path = result.url.path
-            let duration = Int32(result.durationSec)
-            let waveform = result.waveform
-            let ephemeralSeconds = ephemeralExpirationSeconds
-            let res = try await Task.detached(priority: .userInitiated) {
-                try client.sendVoiceNote(
-                    chatJID,
-                    path: path,
-                    duration: duration,
-                    waveform: waveform,
-                    ephemeralSeconds: ephemeralSeconds)
-            }.value
-            // Move the ogg from temp into the media cache under a
-            // per-message filename so the local bubble keeps playing
-            // after restarts (AudioPlayerView resolves the stored
-            // localPath via AVPlayer, which decodes Ogg-Opus natively).
-            let persistent: URL = {
-                if let dir = try? AppPaths.mediaCacheURL() {
-                    return dir.appendingPathComponent("voice-\(res.messageID).ogg")
-                }
-                return URL(fileURLWithPath: NSTemporaryDirectory())
-                    .appendingPathComponent("yawac-voice-\(res.messageID).ogg")
-            }()
-            try? FileManager.default.removeItem(at: persistent)
-            try? FileManager.default.moveItem(at: result.url, to: persistent)
-            let m = UIMessage(
-                id: res.messageID,
-                chatJID: chatJID,
-                senderJID: "me",
-                fromMe: true,
-                timestamp: Date(timeIntervalSince1970: TimeInterval(res.timestamp)),
-                body: .media(kind: "audio",
-                             caption: nil,
-                             fileName: nil,
-                             localPath: persistent.path))
-            messages.append(m)
-            messageIDs.insert(m.id)
-            invalidateTimeline()
-            receiptStatus[m.id] = .sent
-            await persistOutgoing(m)
+            present(try await sender().voiceNote(result))
         } catch {
             let sys = UIMessage(
                 id: UUID().uuidString,
@@ -2083,12 +772,22 @@ final class ConversationViewModel {
             let batch = run.count >= 2 ? run : [items[index]]
             let text = index == 0 ? caption : ""
             let sent: Int
-            if batch.count >= 2 {
-                sent = await sendAlbum(batch, caption: text)
-            } else {
-                let item = batch[0]
-                sent = await sendOneAttachment(url: item.url, kind: item.kind,
-                                                caption: text, viewOnce: item.viewOnce) ? 1 : 0
+            do {
+                let sender = try sender()
+                if batch.count >= 2 {
+                    let files = batch.map { BridgeAlbumFile(path: $0.url.path, kind: $0.kind) }
+                    let album = try await sender.album(files, caption: text)
+                    for item in album.items { present(item) }
+                    if let error = album.error { transientError = "Couldn't finish sending album: \(error)" }
+                    sent = album.items.count
+                } else {
+                    let item = batch[0]
+                    present(try await sender.attachment(url: item.url, kind: item.kind, caption: text, viewOnce: item.viewOnce))
+                    sent = 1
+                }
+            } catch {
+                transientError = "Couldn't send attachment: \(error.localizedDescription)"
+                sent = 0
             }
             index += sent
             if sent < batch.count {
@@ -2101,281 +800,52 @@ final class ConversationViewModel {
                 return
             }
         }
-        for loc in locs {
-            await sendOneLocation(loc)
+        for (index, location) in locs.enumerated() {
+            do {
+                present(try await sender().location(location))
+            } catch {
+                pendingLocations.insert(contentsOf: locs[index...], at: 0)
+                pendingContacts.insert(contentsOf: cards, at: 0)
+                transientError = "Couldn't send location: \(error.localizedDescription)"
+                return
+            }
         }
-        // F104d: WhatsApp distinguishes ContactMessage (one card) from
-        // ContactsArrayMessage (N cards in a single envelope). Match the
-        // server-side shape — a lone card stays on the single-message
-        // path (back-compat with rows persisted before F104 + readable
-        // by older clients), while ≥2 cards fire one ContactsArrayMessage
-        // so the recipient sees one stacked bubble instead of N rows.
-        if cards.count >= 2 {
-            await sendManyContacts(cards)
-        } else {
-            for card in cards {
-                await sendOneContact(card)
+        if !cards.isEmpty {
+            do {
+                present(try await sender().contacts(cards))
+            } catch {
+                pendingContacts.insert(contentsOf: cards, at: 0)
+                transientError = "Couldn't send contacts: \(error.localizedDescription)"
             }
         }
     }
 
-    private func sendOneAttachment(url: URL, kind: String, caption: String,
-                                   viewOnce: Bool = false) async -> Bool {
-        do {
-            let client = self.client
-            let chatJID = self.chatJID
-            let path = url.path
-            let eph = ephemeralExpirationSeconds
-            let res: BridgeSendResult = try await Task.detached(
-                priority: .userInitiated
-            ) {
-                switch kind {
-                case "image":
-                    return try client.sendImage(
-                        chatJID, path: path, caption: caption,
-                        ephemeralSeconds: eph, viewOnce: viewOnce)
-                case "video":
-                    return try client.sendVideo(
-                        chatJID, path: path, caption: caption,
-                        ephemeralSeconds: eph, viewOnce: viewOnce)
-                case "audio":
-                    return try client.sendAudio(
-                        chatJID, path: path, ephemeralSeconds: eph)
-                default:
-                    return try client.sendDocument(
-                        chatJID, path: path, caption: caption,
-                        ephemeralSeconds: eph)
-                }
-            }.value
-            await appendSentAttachment(url: url, kind: kind, caption: caption,
-                                       viewOnce: viewOnce, result: res)
-            return true
-        } catch {
-            transientError = "Couldn't send attachment: \(error.localizedDescription)"
-            return false
-        }
+    private func sender(to destination: String? = nil) throws -> MessageSender {
+        guard let session else { throw WAClient.WAError.bridgeFailure("The session has ended") }
+        return try session.sender(to: destination ?? chatJID, from: client)
     }
 
-    private func sendAlbum(_ items: [PendingAttachment], caption: String) async -> Int {
-        do {
-            let client = self.client
-            let chat = chatJID
-            let files = items.map { BridgeAlbumFile(path: $0.url.path, kind: $0.kind) }
-            let expiration = ephemeralExpirationSeconds
-            let result = try await Task.detached(priority: .userInitiated) {
-                try client.sendAlbum(chat, files: files, caption: caption,
-                                     ephemeralSeconds: expiration)
-            }.value
-            for (index, pair) in zip(items, result.items).enumerated() {
-                await appendSentAttachment(url: pair.0.url, kind: pair.0.kind,
-                                           caption: index == 0 ? caption : "",
-                                           result: pair.1, albumID: result.albumID, albumIndex: index)
-            }
-            if let error = result.error { transientError = "Couldn't finish sending album: \(error)" }
-            return result.items.count
-        } catch {
-            transientError = "Couldn't send album: \(error.localizedDescription)"
-            return 0
-        }
-    }
-
-    private func appendSentAttachment(url: URL, kind: String, caption: String,
-                                      viewOnce: Bool = false, result: BridgeSendResult,
-                                      albumID: String? = nil, albumIndex: Int? = nil) async {
-        let cached = await Task.detached(priority: .utility) {
-            Self.cacheOutgoingMedia(url, messageID: result.messageID)
-        }.value
-        var message = UIMessage(
-            id: result.messageID, chatJID: chatJID, senderJID: "me", fromMe: true,
-            timestamp: Date(timeIntervalSince1970: TimeInterval(result.timestamp)),
-            body: .media(kind: kind,
-                         caption: (kind == "audio" || caption.isEmpty) ? nil : caption,
-                         fileName: kind == "document" ? url.lastPathComponent : nil,
-                         localPath: cached))
-        message.isViewOnce = viewOnce
-        message.albumID = albumID
-        message.albumIndex = albumIndex
-        // A companion sync may arrive before the send call finishes.
-        if let index = messages.firstIndex(where: { $0.id == message.id }) {
-            messages[index] = message
-        } else {
+    private func present(_ sent: MessageSender.Sent) {
+        if let error = sent.saveError { transientError = error.localizedDescription }
+        let message = sent.message
+        guard JIDNormalize.same(message.chatJID, chatJID, client: client) else { return }
+        // A commit or a bridge echo can already have published the real row.
+        if messageIDs.insert(message.id).inserted {
             messages.append(message)
         }
-        messageIDs.insert(message.id)
-        localPaths[message.id] = cached
+        if case .media(_, _, _, let path?, _, _) = message.body {
+            media.recordSent(id: message.id, path: path)
+        }
+        if receiptStatus[message.id] == nil { receiptStatus[message.id] = .sent }
         invalidateTimeline()
-        receiptStatus[message.id] = .sent
-        await persistOutgoing(message)
-    }
-
-    /// Dispatch a single staged location through the bridge and append an
-    /// optimistic bubble. Mirrors the file-send error path: a system row
-    /// is appended on failure so the user sees the surface.
-    private func sendOneLocation(_ loc: LocationPayload) async {
-        do {
-            let client = self.client
-            let chatJID = self.chatJID
-            let ephemeralSeconds = ephemeralExpirationSeconds
-            let res = try await Task.detached(priority: .userInitiated) {
-                try client.sendLocation(
-                    chatJID: chatJID,
-                    latitude: loc.lat,
-                    longitude: loc.lng,
-                    name: loc.name,
-                    address: loc.address,
-                    ephemeralSeconds: ephemeralSeconds)
-            }.value
-            let m = UIMessage(
-                id: res.messageID,
-                chatJID: chatJID,
-                senderJID: "me",
-                fromMe: true,
-                timestamp: Date(timeIntervalSince1970: TimeInterval(res.timestamp)),
-                body: .location(loc, isLive: false, sequence: nil))
-            messages.append(m)
-            messageIDs.insert(m.id)
-            invalidateTimeline()
-            receiptStatus[res.messageID] = .sent
-            await persistOutgoing(m)
-        } catch {
-            let sys = UIMessage(
-                id: UUID().uuidString,
-                chatJID: chatJID,
-                senderJID: "system",
-                fromMe: false,
-                timestamp: .now,
-                body: .system("send failed: \(error.localizedDescription)"))
-            messages.append(sys)
-            messageIDs.insert(sys.id)
-            invalidateTimeline()
-        }
-    }
-
-    /// Dispatch a single staged contact-card through the bridge and append
-    /// an optimistic bubble.
-    private func sendOneContact(_ card: ContactPayload) async {
-        do {
-            let client = self.client
-            let chatJID = self.chatJID
-            let ephemeralSeconds = ephemeralExpirationSeconds
-            let res = try await Task.detached(priority: .userInitiated) {
-                try client.sendContact(
-                    chatJID: chatJID,
-                    vcard: card.vcard,
-                    displayName: card.displayName,
-                    ephemeralSeconds: ephemeralSeconds)
-            }.value
-            let m = UIMessage(
-                id: res.messageID,
-                chatJID: chatJID,
-                senderJID: "me",
-                fromMe: true,
-                timestamp: Date(timeIntervalSince1970: TimeInterval(res.timestamp)),
-                body: .contact(card))
-            messages.append(m)
-            messageIDs.insert(m.id)
-            invalidateTimeline()
-            receiptStatus[res.messageID] = .sent
-            await persistOutgoing(m)
-        } catch {
-            let sys = UIMessage(
-                id: UUID().uuidString,
-                chatJID: chatJID,
-                senderJID: "system",
-                fromMe: false,
-                timestamp: .now,
-                body: .system("send failed: \(error.localizedDescription)"))
-            messages.append(sys)
-            messageIDs.insert(sys.id)
-            invalidateTimeline()
-        }
-    }
-
-    /// Dispatch ≥2 staged contact cards through the bridge as a single
-    /// ContactsArrayMessage and append one bubble carrying all of them.
-    /// Display name is the first card's name + " and N other(s)" so the
-    /// recipient list-view preview line is human-readable (mirrors how
-    /// WhatsApp summarises array-contact threads in the chat list).
-    private func sendManyContacts(_ cards: [ContactPayload]) async {
-        let displayName: String = {
-            guard let first = cards.first else { return "Contacts" }
-            let extra = cards.count - 1
-            return extra > 0
-                ? "\(first.displayName) and \(extra) other\(extra == 1 ? "" : "s")"
-                : first.displayName
-        }()
-        do {
-            let client = self.client
-            let chatJID = self.chatJID
-            let vcards = cards.map { $0.vcard }
-            let ephemeralSeconds = ephemeralExpirationSeconds
-            let res = try await Task.detached(priority: .userInitiated) {
-                try client.sendContacts(
-                    chatJID: chatJID,
-                    displayName: displayName,
-                    vcards: vcards,
-                    ephemeralSeconds: ephemeralSeconds)
-            }.value
-            let m = UIMessage(
-                id: res.messageID,
-                chatJID: chatJID,
-                senderJID: "me",
-                fromMe: true,
-                timestamp: Date(timeIntervalSince1970: TimeInterval(res.timestamp)),
-                body: .contacts(cards))
-            messages.append(m)
-            messageIDs.insert(m.id)
-            invalidateTimeline()
-            receiptStatus[res.messageID] = .sent
-            await persistOutgoing(m)
-        } catch {
-            let sys = UIMessage(
-                id: UUID().uuidString,
-                chatJID: chatJID,
-                senderJID: "system",
-                fromMe: false,
-                timestamp: .now,
-                body: .system("Failed to send contacts: \(error.localizedDescription)"))
-            messages.append(sys)
-            messageIDs.insert(sys.id)
-            invalidateTimeline()
-        }
-    }
-
-    /// Copies a just-sent attachment into the media cache under a per-message
-    /// filename so the optimistic bubble keeps resolving after the picked
-    /// (security-scoped) URL is released. Falls back to the source path.
-    nonisolated private static func cacheOutgoingMedia(
-        _ src: URL, messageID: String
-    ) -> String {
-        guard let dir = try? AppPaths.mediaCacheURL() else { return src.path }
-        let ext = src.pathExtension.isEmpty ? "" : ".\(src.pathExtension)"
-        let dest = dir.appendingPathComponent("out-\(messageID)\(ext)")
-        try? FileManager.default.removeItem(at: dest)
-        do {
-            try FileManager.default.copyItem(at: src, to: dest)
-            return dest.path
-        } catch {
-            return src.path
-        }
-    }
-
-    private func persistOutgoing(_ message: UIMessage, mediaRefJSON: String? = nil) async {
-        let payload = BridgeMessage(outgoing: message, ownJID: client.ownJID, mediaRefJSON: mediaRefJSON)
-        do {
-            guard let session = chatList?.session else { throw WAClient.WAError.bridgeFailure("The sending session has ended") }
-            try await session.recordOutgoing(payload, from: client)
-        } catch {
-            transientError = "Sent message \(message.id), but couldn't save it locally: \(error.localizedDescription)"
-        }
     }
 
     @discardableResult
     private func commit(_ operation: MessageWriter.Operation) async -> Bool {
         do {
-            guard let session = chatList?.session else { throw WAClient.WAError.bridgeFailure("The session has ended") }
+            guard let session else { throw WAClient.WAError.bridgeFailure("The session has ended") }
             let result = try await session.commit(operation, from: client)
-            if session.currentConversation !== self { applyCommitted(result.changed, incoming: []) }
+            if session.currentConversation !== self { applyCommitted(result) }
             return true
         } catch {
             transientError = "Couldn't save message change: \(error.localizedDescription)"
@@ -2394,34 +864,7 @@ final class ConversationViewModel {
 
         let selectable = allowMultiple ? 0 : 1
         do {
-            let client = self.client
-            let chatJID = self.chatJID
-            let ephemeralSeconds = ephemeralExpirationSeconds
-            let res = try await Task.detached(priority: .userInitiated) {
-                try client.sendPollCreation(
-                    chatJID,
-                    question: q,
-                    options: opts,
-                    selectableCount: selectable,
-                    ephemeralSeconds: ephemeralSeconds)
-            }.value
-
-            let m = UIMessage(
-                id: res.messageID,
-                chatJID: chatJID,
-                senderJID: "me",
-                fromMe: true,
-                timestamp: Date(
-                    timeIntervalSince1970: TimeInterval(res.timestamp)),
-                body: .poll(question: res.poll.question,
-                            options: res.poll.options,
-                            selectableCount: res.poll.selectableCount))
-
-            messages.append(m)
-            messageIDs.insert(m.id)
-            invalidateTimeline()
-            receiptStatus[m.id] = .sent
-            await persistOutgoing(m)
+            present(try await sender().poll(question: q, options: opts, selectable: selectable))
         } catch {
             transientError =
                 "Couldn't create poll: \(error.localizedDescription)"
@@ -2445,15 +888,7 @@ final class ConversationViewModel {
         let (body, mentionedJIDs) = Self.encodeMentions(
             body: trimmed, mentions: mentionsSnapshot, allParticipants: allP)
         do {
-            let client = self.client
-            let chatJID = self.chatJID
-            let ephemeralSeconds = ephemeralExpirationSeconds
-            _ = try await Task.detached(priority: .userInitiated) {
-                try client.editText(
-                    chatJID, m.id, body,
-                    mentionedJIDs: mentionedJIDs,
-                    ephemeralSeconds: ephemeralSeconds)
-            }.value
+            try await sender().edit(id: m.id, body: body, mentions: mentionedJIDs)
             applyLocalEdit(messageID: m.id, newText: body, at: Date())
             editTarget = nil
         } catch {
@@ -2532,7 +967,7 @@ final class ConversationViewModel {
     }
 
     func applyPollVote(pollMessageID: String, voterJID: String, optionHashes: [String]) {
-        if historyLoadID != nil { votesDuringHistory.append((pollMessageID, voterJID, optionHashes)) }
+        history.recordVote(id: pollMessageID, voter: voterJID, hashes: optionHashes)
         var byHash = pollVotes[pollMessageID] ?? [:]
         // A new vote from this voter replaces any prior selections — matches
         // WhatsApp semantics for both single- and multi-select polls.
@@ -2564,35 +999,11 @@ final class ConversationViewModel {
                   pollFromMe: Bool) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            // For our own polls UIMessage.senderJID is the "me" sentinel,
-            // but whatsmeow's vote-encryption needs the real bare JID
-            // (that's the key it stored the message-secret under in
-            // PutMessageSecret). Resolve fromMe → ownJID before crossing
-            // the bridge.
-            let resolvedSender = pollFromMe ? self.client.ownJID : pollSenderJID
             do {
-                let client = self.client
-                let chatJID = self.chatJID
-                let ephemeralSeconds = self.ephemeralExpirationSeconds
-                _ = try await Task.detached(priority: .userInitiated) {
-                    try client.sendPollVote(
-                        chatJID: chatJID,
-                        pollMsgID: messageID,
-                        pollSenderJID: resolvedSender,
-                        pollFromMe: pollFromMe,
-                        optionHashes: hashes,
-                        pollOptions: options,
-                        ephemeralSeconds: ephemeralSeconds)
-                }.value
-                // Optimistically tally our own vote so the bubble updates
-                // immediately. Use the account's bare JID so the phone's
-                // PollUpdate echo coalesces with this entry instead of
-                // double-counting.
+                try await sender().vote(id: messageID, sender: pollSenderJID, fromMe: pollFromMe,
+                                        hashes: hashes, options: options)
                 let me = self.client.ownJID
                 if !me.isEmpty {
-                    self.applyPollVote(pollMessageID: messageID,
-                                       voterJID: me,
-                                       optionHashes: hashes)
                     _ = await commit(.vote(chat: chatJID, message: messageID, voter: me,
                                            hashes: hashes, at: .now))
                 }
@@ -2622,18 +1033,7 @@ final class ConversationViewModel {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let client = self.client
-                let chatJID = self.chatJID
-                let ephemeralSeconds = self.ephemeralExpirationSeconds
-                _ = try await Task.detached(priority: .userInitiated) {
-                    try client.sendReaction(
-                        chatJID: chatJID,
-                        targetMsgID: messageID,
-                        targetSenderJID: targetSenderJID,
-                        targetFromMe: targetFromMe,
-                        emoji: emoji,
-                        ephemeralSeconds: ephemeralSeconds)
-                }.value
+                try await sender().react(id: messageID, sender: targetSenderJID, fromMe: targetFromMe, emoji: emoji)
                 let rx = BridgeReaction(
                     chatJID: self.chatJID,
                     targetMessageID: messageID,
@@ -2641,7 +1041,6 @@ final class ConversationViewModel {
                     senderJID: "me",
                     emoji: emoji,
                     timestamp: Int64(Date().timeIntervalSince1970))
-                self.applyReaction(rx)
                 _ = await self.commit(.reaction(rx))
             } catch {
                 let sys = UIMessage(
@@ -2709,11 +1108,7 @@ final class ConversationViewModel {
     /// Report consumption only after the writer commits the permanent lock.
     @MainActor
     func revealViewOnce(messageID: String) {
-        Task {
-            guard await commit(.mutation(.viewOnce(id: messageID))) else { return }
-            localPaths.removeValue(forKey: messageID)
-            invalidateTimeline()
-        }
+        Task { await commit(.mutation(.viewOnce(id: messageID))) }
     }
 
     /// The newest currently-pinned message in this chat, or nil. The
@@ -2771,7 +1166,7 @@ final class ConversationViewModel {
 
     func applyReaction(_ r: BridgeReaction) {
         guard JIDNormalize.canonical(r.chatJID, client: client) == chatJID else { return }
-        if historyLoadID != nil { reactionsDuringHistory.append(r) }
+        history.record(r)
         var byMsg = reactionsBySender[r.targetMessageID] ?? [:]
         if r.emoji.isEmpty {
             byMsg.removeValue(forKey: r.senderJID)
@@ -2790,50 +1185,6 @@ final class ConversationViewModel {
         // observe a single "content might have moved" signal and reapply
         // the scroll-to-bottom-if-atBottom logic.
         invalidateTimeline()
-    }
-
-    // F52: pending receipt queue + 50ms debounce. Previously every
-    // .receipt event from the bridge ran `receiptStatus[id] = status`
-    // immediately, and a single multi-ID receipt did N subscript
-    // writes — each one invalidates every observer of receiptStatus
-    // (SwiftUI Observation cannot track per-key Dict reads). During
-    // sync bursts that translated into 10s-100s of body re-evals per
-    // second on every visible MessageRow. Batch into a single flush
-    // window so a burst lands as one merged write.
-    @ObservationIgnored private var pendingReceipts: [(id: String, status: UIMessage.Status)] = []
-    @ObservationIgnored private var pendingReceiptFlush: Task<Void, Never>?
-
-    func applyReceipt(_ r: BridgeReceipt) {
-        let status: UIMessage.Status
-        switch r.status {
-        case "read":      status = .read
-        case "played":    status = .played
-        case "delivered": status = .delivered
-        default:          status = .sent
-        }
-        for id in r.messageIDs {
-            pendingReceipts.append((id, status))
-        }
-        guard pendingReceiptFlush == nil else { return }
-        pendingReceiptFlush = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(50))
-            guard let self else { return }
-            self.flushReceipts()
-        }
-    }
-
-    @MainActor
-    private func flushReceipts() {
-        let batch = pendingReceipts
-        pendingReceipts.removeAll(keepingCapacity: true)
-        pendingReceiptFlush = nil
-        if batch.isEmpty { return }
-        // Resolve to final-status-per-id before writing so a burst that
-        // bumps sent→delivered→read collapses to one subscript write.
-        receiptStatus.merge(
-            Dictionary(batch.map { ($0.id, $0.status) },
-                       uniquingKeysWith: { $1.sortOrder > $0.sortOrder ? $1 : $0 })
-        ) { old, new in new.sortOrder > old.sortOrder ? new : old }
     }
 
     // MARK: - Draft persistence
@@ -2928,16 +1279,6 @@ final class ConversationViewModel {
         var seen = Set<String>()
         let deduped = jids.filter { seen.insert($0).inserted }
         return (out, deduped)
-    }
-
-    /// Resolves the disappearing-message timer (seconds) of an arbitrary
-    /// chat by JID. Used by `executeForward` so each outbound forward
-    /// inherits its **destination** chat's timer, not the source
-    /// conversation's `self.ephemeralExpirationSeconds`. Falls back to 0
-    /// (non-disappearing) when the chat isn't in the sidebar yet.
-    private func dstEphemeralSec(_ dstJID: String) -> Int32 {
-        chatList?.chats.first(where: { $0.jid == dstJID })?
-            .ephemeralExpirationSeconds ?? 0
     }
 
     /// Substring before the first `@` of a JID — the phone or LID number

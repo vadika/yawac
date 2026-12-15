@@ -13,6 +13,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
@@ -101,11 +102,15 @@ func init() {
 
 // Client wraps a *whatsmeow.Client and is the primary handle exposed to Swift.
 type Client struct {
-	mu     sync.Mutex
-	wa     *whatsmeow.Client
-	sink   EventSink
-	cancel context.CancelFunc
-	dbPath string
+	mu        sync.Mutex
+	wa        *whatsmeow.Client
+	cancel    context.CancelFunc
+	dbPath    string
+	container *sqlstore.Container
+
+	// Slow event consumers must not hold the connection lifecycle lock.
+	eventMu sync.Mutex
+	sink    EventSink
 
 	// pendingRetry tracks in-flight media retry requests, keyed by message
 	// ID, so we can resume a download once the phone sends back the new
@@ -152,6 +157,7 @@ func NewClient(dbPath string) (*Client, error) {
 	}
 	dev, err := container.GetFirstDevice(context.Background())
 	if err != nil {
+		_ = container.Close()
 		return nil, fmt.Errorf("get device: %w", err)
 	}
 	log := waLog.Stdout("whatsmeow", "INFO", true)
@@ -191,6 +197,7 @@ func NewClient(dbPath string) (*Client, error) {
 	return &Client{
 		wa:           wa,
 		dbPath:       dbPath,
+		container:    container,
 		pendingRetry: map[string]MediaRef{},
 	}, nil
 }
@@ -205,6 +212,10 @@ func (c *Client) Close() {
 	}
 	if c.wa != nil {
 		c.wa.Disconnect()
+	}
+	if c.container != nil {
+		_ = c.container.Close()
+		c.container = nil
 	}
 }
 
