@@ -30,6 +30,7 @@ protocol PhoneValidating: AnyObject {
 class WAClient: PhoneValidating, LIDResolving {
     enum Event {
         case qr(String)
+        case pairingFailed(String)
         case pairSuccess
         case connected
         case disconnected
@@ -1120,7 +1121,16 @@ class WAClient: PhoneValidating, LIDResolving {
         let dec = JSONDecoder()
         switch kind {
         case "QR":
-            return .qr((try? dec.decode(BridgeQR.self, from: data))?.code ?? "")
+            guard let qr = try? dec.decode(BridgeQR.self, from: data), !qr.code.isEmpty else { break }
+            return .qr(qr.code)
+        case "PairError":
+            struct Failure: Decodable { let reason: String }
+            if (try? dec.decode(Failure.self, from: data))?.reason == "client-outdated" {
+                return .pairingFailed("WhatsApp requires a newer version of yawac. Check for an update.")
+            }
+            return .pairingFailed("Pairing failed. Reopen yawac to try again.")
+        case "PairTimeout":
+            return .pairingFailed("Pairing timed out. Reopen yawac for a new QR code.")
         case "PairSuccess":   return .pairSuccess
         case "Connected":     return .connected
         case "Disconnected":  return .disconnected

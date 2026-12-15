@@ -39,8 +39,8 @@ func (c *Client) handleWAEvent(evt any) {
 		b, _ := json.Marshal(map[string]any{"reason": v.Reason.String()})
 		c.dispatch("LoggedOut", string(b))
 	case *events.QR:
-		b, _ := json.Marshal(map[string]any{"codes": v.Codes})
-		c.dispatch("QR", string(b))
+		// pumpQR delivers one active code at a time from this batch.
+		return
 	case *events.PairSuccess:
 		b, _ := json.Marshal(map[string]any{
 			"id":       v.ID.String(),

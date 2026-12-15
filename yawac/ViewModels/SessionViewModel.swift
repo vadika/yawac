@@ -649,6 +649,9 @@ final class SessionViewModel {
         case .qr(let code):
             qrCode = code
             state = .needsPair
+        case .pairingFailed(let message):
+            qrCode = nil
+            state = .error(message)
         case .pairSuccess:
             qrCode = nil
             state = .ready
@@ -760,11 +763,13 @@ final class SessionViewModel {
             Task { await self.finishLogout(client: client, remote: true) }
             return
         }
-        if case .qr = event {
+        switch event {
+        case .qr, .pairingFailed:
             guard account == nil else { return }
             await flushPendingWrites()
-            if admittingEvents { applyControl(event) }
+            if admittingEvents, account == nil { applyControl(event) }
             return
+        default: break
         }
         let needsIdentity: Bool
         switch event {

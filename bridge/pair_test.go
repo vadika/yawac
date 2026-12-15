@@ -1,9 +1,27 @@
 package bridge
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types/events"
 )
+
+func TestPairingEmitsOnlyCurrentQRCode(t *testing.T) {
+	c := &Client{}
+	sink := newRecSink()
+	c.SetEventSink(sink)
+	c.handleWAEvent(&events.QR{Codes: []string{"first", "second"}})
+	ch := make(chan whatsmeow.QRChannelItem, 1)
+	ch <- whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "first"}
+	close(ch)
+	c.pumpQR(ch)
+	if len(sink.events) != 1 || sink.events[0].kind != "QR" || sink.events[0].payload != `{"code":"first"}` {
+		t.Fatal("expected a single QR event with the active code")
+	}
+}
 
 func TestConnectEmitsQRWhenUnpaired(t *testing.T) {
 	if testing.Short() {
@@ -25,7 +43,8 @@ func TestConnectEmitsQRWhenUnpaired(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 	e := sink.wait(t, "QR", 15*time.Second)
-	if len(e.payload) < 5 {
-		t.Fatalf("QR payload too short: %q", e.payload)
+	var qr struct{ Code string }
+	if json.Unmarshal([]byte(e.payload), &qr) != nil || qr.Code == "" {
+		t.Fatal("expected a nonempty pairing code")
 	}
 }

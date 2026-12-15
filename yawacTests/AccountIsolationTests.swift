@@ -32,6 +32,27 @@ final class AccountIsolationTests: XCTestCase {
                       contact: nil, contactsArray: nil, isViewOnce: false)
     }
 
+    func testPairingErrorsClearTheCodeWithoutOpeningAnAccount() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = SessionViewModel()
+        try await session.start(client: client(), root: root)
+        await session.receive(WAClient.decode(kind: "QR", payload: #"{"code":"current"}"#))
+        await session.receive(WAClient.decode(kind: "QR", payload: #"{"codes":["invalid"]}"#))
+        XCTAssertEqual(session.qrCode, "current")
+        await session.receive(WAClient.decode(kind: "PairError", payload: #"{"reason":"client-outdated"}"#))
+        XCTAssertNil(session.qrCode)
+        guard case .error(let message) = session.state else { return XCTFail("Missing pairing error") }
+        XCTAssertTrue(message.contains("update"))
+        await session.receive(.qr("replacement"))
+        XCTAssertEqual(session.state, .needsPair)
+        await session.receive(WAClient.decode(kind: "PairTimeout", payload: "{}"))
+        XCTAssertNil(session.qrCode)
+        if case .error = session.state {} else { XCTFail("Missing timeout") }
+        XCTAssertNil(session.account)
+        XCTAssertNil(session.messageWriter)
+        await session.stopSessionWork()
+    }
+
     func testPairLogoutSwitchAndRestoreHistory() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let originalDevice = try AppPaths.databaseURL(root: root)

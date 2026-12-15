@@ -6,7 +6,17 @@ import (
 	"fmt"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store"
 )
+
+func init() {
+	// WhatsApp rejects the history fork's bundled revision with 405 before
+	// issuing a QR. Use upstream 46e3a362c919's revision until the fork catches up.
+	minimum := store.WAVersionContainer{2, 3000, 1054751086}
+	if store.GetWAVersion().LessThan(minimum) {
+		store.SetWAVersion(minimum)
+	}
+}
 
 // Connect opens a websocket to WhatsApp. If unpaired, QR events will be
 // emitted via the EventSink ("QR" kind) until the user scans or times out.
@@ -48,7 +58,7 @@ func (c *Client) Connect() error {
 func (c *Client) pumpQR(ch <-chan whatsmeow.QRChannelItem) {
 	for evt := range ch {
 		switch evt.Event {
-		case "code":
+		case whatsmeow.QRChannelEventCode:
 			c.dispatch("QR", fmt.Sprintf(`{"code":%q}`, evt.Code))
 		case "success":
 			c.dispatch("PairSuccess", `{}`)
