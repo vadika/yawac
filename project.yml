@@ -76,8 +76,8 @@ targets:
             CFBundleTypeRole: Editor
             CFBundleURLSchemes:
               - whatsapp
-        CFBundleShortVersionString: "0.10.70"
-        CFBundleVersion: "153"
+        CFBundleShortVersionString: "0.10.71"
+        CFBundleVersion: "154"
         ATSApplicationFontsPath: Fonts
         CFBundleIconName: AppIcon
         # F72: prevent macOS from spawning a second yawac instance when

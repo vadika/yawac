@@ -535,6 +535,7 @@ struct ConversationView: View {
                                         // target position (~2s on a 2500-row
                                         // rewindow slice).
                                         _ = await vm.rewindowAround(targetID: target, beforeCount: 0)
+                                        guard self.vm === vm else { return }
                                         scrollAnchorID = target
                                         lastSeenCount = vm.messages.count
                                     }
@@ -597,6 +598,9 @@ struct ConversationView: View {
                             session.pendingJumpChatJID = nil
                         }
                     }
+                    // Reusing a long chat's lazy stack can leave every row of a
+                    // shorter chat outside the viewport, even at the bottom.
+                    .id(vm.chatJID)
                     if vm.forwardSelecting {
                         forwardBar(vm)
                     } else {
@@ -671,6 +675,8 @@ struct ConversationView: View {
             // never appears, atBottom stays false, and the chevron is
             // free to show as expected.
             didInitialScroll = false
+            scrollAnchorID = nil
+            lastVisibleMessageID = nil
             atBottom = false
             lastSeenCount = 0
             self.vm?.stopConversationWork()
