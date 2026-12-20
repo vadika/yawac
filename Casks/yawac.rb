@@ -1,6 +1,6 @@
 cask "yawac" do
-  version "0.10.71"
-  sha256 "04213b56317506f566f87ed73cf12092d48f3005988638d0db8bb64e34f4c9bb"
+  version "0.10.72"
+  sha256 "9444d5587653c24f1241cbb4f12943617bd78c46f74dba9078688740270abdbe"
 
   url "https://github.com/vadika/yawac/releases/download/v#{version}/yawac-#{version}.zip"
   name "yawac"
