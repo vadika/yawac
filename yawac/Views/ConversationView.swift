@@ -690,7 +690,9 @@ struct ConversationView: View {
             // for the chat the user is viewing. A reconnect-wide fan-out woke
             // the phone once per stored chat and caused false alerts/battery
             // drain. Session-level dedupe keeps this to one request per chat.
-            await session.recovery?.requestRecentHistoryIfNeeded(for: chatJID)
+            await vm.history.waitForLoad()
+            guard !Task.isCancelled, session.currentConversation === vm else { return }
+            await session.recovery?.requestRecentHistoryIfNeeded(for: chatJID, emptyChat: vm.messages.isEmpty)
             guard !Task.isCancelled, session.currentConversation === vm else { return }
             // Don't bulk-clear unread on chat open — let
             // ViewportReadModifier dwell-mark each visible row instead

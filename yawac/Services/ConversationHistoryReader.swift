@@ -25,12 +25,23 @@ struct ConversationHistoryReader: Sendable {
         }.value
     }
 
-    static func oldestAnchors(in container: ModelContainer) async throws -> [HistoryAnchor] {
+    static func backfillTargets(in container: ModelContainer) async throws -> (anchors: [HistoryAnchor], empty: [String]) {
         try await Task.detached(priority: .userInitiated) {
             let context = ModelContext(container)
             let chats = try context.fetch(FetchDescriptor<PersistedChat>(
                 sortBy: [SortDescriptor(\.lastTimestamp, order: .reverse)]))
-            return try chats.compactMap { try anchor(.oldest, chatJID: $0.jid, in: context) }
+            var anchors: [HistoryAnchor] = []
+            var empty: [String] = []
+            for chat in chats {
+                if let oldest = try anchor(.oldest, chatJID: chat.jid, in: context) {
+                    anchors.append(oldest)
+                } else if !chat.isCommunityParent,
+                          chat.lastTimestamp.timeIntervalSince1970 > 0 || chat.lastMessageID != nil || chat.unread > 0 {
+                    // The sidebar also persists address-book contacts with no conversation.
+                    empty.append(chat.jid)
+                }
+            }
+            return (anchors, empty)
         }.value
     }
 

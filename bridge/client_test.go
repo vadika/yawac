@@ -5,7 +5,26 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"google.golang.org/protobuf/proto"
 )
+
+func TestDesktopHistoryRegistration(t *testing.T) {
+	c, err := NewClient(filepath.Join(t.TempDir(), "pair.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	payload := c.wa.Store.GetClientPayload().GetDevicePairingData()
+	var props waCompanionReg.DeviceProps
+	if err := proto.Unmarshal(payload.GetDeviceProps(), &props); err != nil {
+		t.Fatal(err)
+	}
+	if props.GetPlatformType() != waCompanionReg.DeviceProps_DESKTOP || !props.GetRequireFullSync() {
+		t.Fatalf("unexpected pairing profile: %s, full sync %t", props.GetPlatformType(), props.GetRequireFullSync())
+	}
+}
 
 func TestNewClientCreatesStore(t *testing.T) {
 	dir := t.TempDir()

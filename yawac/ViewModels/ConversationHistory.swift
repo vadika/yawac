@@ -160,7 +160,7 @@ final class ConversationHistory {
                 }
                 if !hasMoreStoredHistory { break }
             }
-            if requestPhone, !Task.isCancelled { self?.olderUnavailable = true }
+            if requestPhone, !Task.isCancelled, self?.cursor != nil { self?.olderUnavailable = true }
         }
     }
 }

@@ -118,8 +118,8 @@ final class RecoveryCoordinator {
         catch { NSLog("[yawac/backfill] history request failed: %@", error.localizedDescription) }
     }
 
-    func requestRecentHistoryIfNeeded(for chatJID: String) async {
-        guard !stopped, historyBackfillCompleted else { return }
+    func requestRecentHistoryIfNeeded(for chatJID: String, emptyChat: Bool = false) async {
+        guard !stopped, historyBackfillCompleted || emptyChat else { return }
         let jid = JIDNormalize.canonical(chatJID, client: client)
         guard !jid.isEmpty, recentChats.insert(jid).inserted else { return }
         do { try await send(.recent(jid)) }
@@ -154,14 +154,19 @@ final class RecoveryCoordinator {
         case .expiredMedia(let id): (position, automatic, delay) = (.message(id), true, .seconds(10))
         case .manualMedia(let id): (position, automatic, delay) = (.message(id), false, .seconds(10))
         }
-        guard let anchor = try await reader.anchor(position) else { return false }
-        let key = anchor.msgID
-        if automatic, !automaticRefreshes.insert(key).inserted { return false }
-        do {
-            try await send(.older(anchor, count: 50))
-        } catch {
-            if automatic { automaticRefreshes.remove(key) }
-            throw error
+        if let anchor = try await reader.anchor(position) {
+            let key = anchor.msgID
+            if automatic, !automaticRefreshes.insert(key).inserted { return false }
+            do {
+                try await send(.older(anchor, count: 50))
+            } catch {
+                if automatic { automaticRefreshes.remove(key) }
+                throw error
+            }
+        } else {
+            guard case .olderPage = purpose else { return false }
+            // An explicit retry can repeat an unanswered automatic request.
+            try await send(.recent(reader.chatJID))
         }
         try await historySleep(delay)
         try Task.checkCancellation()
@@ -241,7 +246,7 @@ final class RecoveryCoordinator {
 
     func receivedChunk(type: String, progress: Int, messages: Int) {
         guard !stopped, ["INITIAL_BOOTSTRAP", "RECENT", "FULL", "ON_DEMAND"].contains(type) else { return }
-        if !historyBackfillCompleted {
+        if messages > 0, !historyBackfillCompleted {
             historyBackfillCompleted = true
             UserDefaults.standard.set(true, forKey: backfillKey)
         }
@@ -326,13 +331,20 @@ final class RecoveryCoordinator {
     private func runDeepBackfill() async throws -> String {
         var stableRounds: [String: Int] = [:]
         var inactiveChats: Set<String> = []
-        for _ in 1...30 {
+        for round in 1...30 {
             try Task.checkCancellation()
             await flushPendingWrites()
-            let before = try await historyAnchors()
+            let before = try await historyTargets()
             try Task.checkCancellation()
-            let active = before.filter { !inactiveChats.contains($0.jid) }
-            if active.isEmpty { return "No stored anchors available" }
+            let active = before.anchors.filter { !inactiveChats.contains($0.jid) }
+            // Ask once per manual sync. A reply supplies an anchor for the next round.
+            let empty = round == 1 ? before.empty : []
+            if active.isEmpty && empty.isEmpty { return "No stored anchors available" }
+            for jid in empty {
+                try Task.checkCancellation()
+                try await send(.recent(jid))
+                try await historySleep(.milliseconds(100))
+            }
             let count = active.count <= 5 ? 500 : 200
             for anchor in active {
                 try Task.checkCancellation()
@@ -345,9 +357,9 @@ final class RecoveryCoordinator {
             try await historySleep(.seconds(60))
             try Task.checkCancellation()
             await flushPendingWrites()
-            let after = Dictionary((try await historyAnchors()).map { ($0.jid, $0.tsUnix) }, uniquingKeysWith: min)
+            let after = Dictionary((try await historyTargets()).anchors.map { ($0.jid, $0.tsUnix) }, uniquingKeysWith: min)
             try Task.checkCancellation()
-            var deeper = 0
+            var deeper = empty.count(where: { after[$0] != nil })
             for anchor in active {
                 if let timestamp = after[anchor.jid], timestamp < anchor.tsUnix {
                     deeper += 1
@@ -362,10 +374,10 @@ final class RecoveryCoordinator {
         return "Reached the 30-round limit"
     }
 
-    private func historyAnchors() async throws -> [HistoryAnchor] {
-        if let historyAnchorLoader { return try await historyAnchorLoader() }
-        guard let container else { return [] }
-        return try await ConversationHistoryReader.oldestAnchors(in: container)
+    private func historyTargets() async throws -> (anchors: [HistoryAnchor], empty: [String]) {
+        if let historyAnchorLoader { return (try await historyAnchorLoader(), []) }
+        guard let container else { return ([], []) }
+        return try await ConversationHistoryReader.backfillTargets(in: container)
     }
 
     private func armFullSyncTimeout() {

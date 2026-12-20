@@ -49,19 +49,16 @@ func applyDeeperHistorySyncDefaults() {
 	cfg.CompleteOnDemandReady = proto.Bool(true)
 }
 
-// applyYawacBrand overrides whatsmeow's stock DeviceProps Os +
-// PlatformType so the phone's linked-devices list shows "yawac" with
-// a macOS desktop icon instead of "whatsmeow · other platform · other
-// device". F86. Phone-side reads Os as the human-visible device name
-// and PlatformType drives the icon — CATALINA = 12 is WhatsApp
-// Desktop's own macOS slot, the closest match for a native macOS
-// companion.
-//
-// Only matters at FIRST pair (or after Logout + re-pair). Existing
-// pairings are stuck with whatever they registered.
+// Registration only. CATALINA is Portal TV, even with a macOS QR code.
 func applyYawacBrand() {
 	store.DeviceProps.Os = proto.String("yawac")
-	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CATALINA.Enum()
+	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_DESKTOP.Enum()
+}
+
+func init() {
+	applyDeeperHistorySyncDefaults()
+	applyYawacBrand()
+	redirectStderr()
 }
 
 // redirectStderr is run once at package init so logs (whatsmeow's
@@ -72,7 +69,7 @@ func applyYawacBrand() {
 // Skipped when running under `go test` — the redirect swallows test
 // output and makes CI failures invisible. Detected via the test binary
 // suffix that the Go toolchain produces.
-func init() {
+func redirectStderr() {
 	if strings.HasSuffix(os.Args[0], ".test") ||
 		strings.Contains(os.Args[0], "/_test/") ||
 		strings.HasSuffix(os.Args[0], "/xctest") ||
@@ -90,14 +87,6 @@ func init() {
 	fmt.Fprintf(os.Stderr,
 		"[yawac] === bridge init %s ===\n",
 		time.Now().Format(time.RFC3339))
-	// Override whatsmeow's default DeviceProps to ask the phone for
-	// deep history at pair time. Must run BEFORE any whatsmeow.NewClient
-	// call — DeviceProps is a package-level singleton consulted at
-	// registration.
-	applyDeeperHistorySyncDefaults()
-	// F86: brand the linked-device entry as "yawac · macOS" instead
-	// of "whatsmeow · other platform".
-	applyYawacBrand()
 }
 
 // Client wraps a *whatsmeow.Client and is the primary handle exposed to Swift.
